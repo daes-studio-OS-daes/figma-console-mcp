@@ -9,7 +9,7 @@
 // detect stale cached plugins. Bumped by scripts/release.sh ONLY when plugin files
 // change (see issue #62); server-only releases leave it alone, so it may lag
 // package.json — that's intentional, not drift.
-var PLUGIN_VERSION = '1.39.0'; // Last release in which plugin files changed.
+var PLUGIN_VERSION = '2.1.2'; // Last release in which plugin files changed.
 
 console.log('🌉 [Desktop Bridge] Plugin loaded (v' + PLUGIN_VERSION + ')');
 
@@ -1164,8 +1164,102 @@ figma.ui.onmessage = async (msg) => {
         return null;
       }
 
+      function round2(n) {
+        return typeof n === 'number' && !isNaN(n) ? Math.round(n * 100) / 100 : undefined;
+      }
+
+      // A paint list as one comparable string: the bound token or hex for a
+      // solid, the stops for a gradient, 'image'/'video' otherwise. Paint
+      // opacity below 1 is appended ('@0.5'), extra visible paints as '+N'.
+      // Without this, gradients, images and a stroke faded to 0 diff as equal.
+      function paintSig(paints, bound) {
+        if (!paints || typeof paints === 'symbol' || !paints.length) return null;
+        var vis = [];
+        for (var pi = 0; pi < paints.length; pi++) {
+          if (paints[pi].visible !== false) vis.push(pi);
+        }
+        if (!vis.length) return null;
+        var p = paints[vis[0]];
+        var tok = null;
+        if (p.boundVariables && p.boundVariables.color && p.boundVariables.color.id) tok = resolveVarId(p.boundVariables.color.id);
+        else if (Array.isArray(bound) && bound[vis[0]] && bound[vis[0]].id) tok = resolveVarId(bound[vis[0]].id);
+        var s;
+        if (tok) s = tok;
+        else if (p.type === 'SOLID' && p.color) s = colorHex(p.color);
+        else if (p.type && p.type.indexOf('GRADIENT_') === 0) {
+          s = p.type.slice(9).toLowerCase() + '-gradient(' + (p.gradientStops || []).map(function(g) { return colorHex(g.color); }).join(', ') + ')';
+        } else s = (p.type || 'paint').toLowerCase();
+        if (typeof p.opacity === 'number' && p.opacity < 1) s += ' @' + round2(p.opacity);
+        if (vis.length > 1) s += ' +' + (vis.length - 1);
+        return s;
+      }
+
+      // Corner radius as a number, or 'tl tr br bl' when corners differ;
+      // bound corners use the token name. undefined for nodes without corners.
+      var CORNERS = ['topLeftRadius', 'topRightRadius', 'bottomRightRadius', 'bottomLeftRadius'];
+      function radiusSig(n) {
+        try {
+          var bv = n.boundVariables || {};
+          var vals = [];
+          for (var ri = 0; ri < CORNERS.length; ri++) {
+            var b = bv[CORNERS[ri]];
+            var val = b && b.id ? resolveVarId(b.id) : round2(n[CORNERS[ri]]);
+            if (val === undefined) return undefined;
+            vals.push(val);
+          }
+          return vals[0] === vals[1] && vals[1] === vals[2] && vals[2] === vals[3] ? vals[0] : vals.join(' ');
+        } catch (e) { return undefined; }
+      }
+
+      // Tokens bound to anything other than paints and corners (padding, gap,
+      // width, font size...). A variant can swap the token while the value in
+      // the current mode stays the same.
+      var SKIP_BOUND = { fills: 1, strokes: 1, effects: 1, componentProperties: 1, textRangeFills: 1, topLeftRadius: 1, topRightRadius: 1, bottomLeftRadius: 1, bottomRightRadius: 1 };
+      function boundTokens(n) {
+        var out = null;
+        try {
+          var bv = n.boundVariables || {};
+          for (var bk in bv) {
+            if (SKIP_BOUND[bk]) continue;
+            var tk = resolveBoundColor(bv[bk]);
+            if (tk) {
+              if (!out) out = {};
+              out[bk] = tk;
+            }
+          }
+        } catch (e) {}
+        return out;
+      }
+
+      // Keys whose values differ between two token maps (null = removed).
+      function diffTokens(a, b) {
+        a = a || {};
+        b = b || {};
+        var out = null;
+        var k;
+        for (k in a) if (a[k] !== b[k]) { if (!out) out = {}; out[k] = a[k]; }
+        for (k in b) if (!(k in a)) { if (!out) out = {}; out[k] = null; }
+        return out;
+      }
+
+      function shortHash(str) {
+        var h = 5381;
+        for (var hi = 0; hi < str.length; hi++) h = ((h << 5) + h + str.charCodeAt(hi)) | 0;
+        return (h >>> 0).toString(16);
+      }
+
+      function textValue(v, fmt) {
+        if (v === undefined || v === null) return null;
+        if (typeof v === 'symbol') return 'mixed';
+        return fmt ? fmt(v) : v;
+      }
+      function unitValue(u) {
+        if (u.unit === 'AUTO') return 'auto';
+        return round2(u.value) + (u.unit === 'PERCENT' ? '%' : 'px');
+      }
+
       // Extract visual signature from a variant for diffing
-      function extractSignature(variant) {
+      async function extractSignature(variant) {
         var sig = {};
 
         // Find the main interactive element — prioritize by: has strokes (input fields),
@@ -1196,6 +1290,19 @@ figma.ui.onmessage = async (msg) => {
           }
         }
 
+        // No stroked/frame child: the variant itself carries the visuals
+        // (e.g. a button whose fill sits on the component).
+        if (!mainChild) mainChild = variant;
+        // Layer paths whose values the top-level fields already report.
+        sig._mainPath = mainChild === variant ? null : mainChild.name;
+        sig._textPath = null;
+
+        // Geometry and structure, so variants that differ in size or content
+        // (2 icons vs 6 icons) don't diff as identical (#121).
+        sig.width = Math.round(variant.width * 100) / 100;
+        sig.height = Math.round(variant.height * 100) / 100;
+        sig.children = variant.children ? variant.children.map(function(c) { return c.name; }) : [];
+
         if (mainChild) {
               var child = mainChild;
               // This is the main interactive frame
@@ -1205,17 +1312,13 @@ figma.ui.onmessage = async (msg) => {
                 sig.strokeToken = resolveBoundColor(bv.strokes);
                 sig.strokeWeight = child.strokeWeight;
 
-                // Raw colors as fallback
-                if (!sig.fillToken && child.fills && child.fills.length > 0 && child.fills[0].color) {
-                  var fc = child.fills[0].color;
-                  sig.fillHex = '#' + Math.round(fc.r*255).toString(16).padStart(2,'0') + Math.round(fc.g*255).toString(16).padStart(2,'0') + Math.round(fc.b*255).toString(16).padStart(2,'0');
-                }
-                if (!sig.strokeToken && child.strokes && child.strokes.length > 0 && child.strokes[0].color) {
-                  var sc = child.strokes[0].color;
-                  sig.strokeHex = '#' + Math.round(sc.r*255).toString(16).padStart(2,'0') + Math.round(sc.g*255).toString(16).padStart(2,'0') + Math.round(sc.b*255).toString(16).padStart(2,'0');
-                }
+                // Raw paint as fallback (hex, gradient or image, with opacity)
+                if (!sig.fillToken) sig.fillHex = paintSig(child.fills) || undefined;
+                if (!sig.strokeToken) sig.strokeHex = paintSig(child.strokes) || undefined;
                 sig.effects = child.effects && child.effects.length > 0 ? child.effects : null;
-                sig.opacity = child.opacity < 1 ? child.opacity : null;
+                sig.opacity = child.opacity < 1 ? Math.round(child.opacity * 100) / 100 : null;
+                var mr = radiusSig(child);
+                if (mr !== undefined) sig.cornerRadius = mr;
               } catch(e) {}
 
               // Check text children for color changes
@@ -1223,13 +1326,11 @@ figma.ui.onmessage = async (msg) => {
                 for (var t = 0; t < child.children.length; t++) {
                   var textChild = child.children[t];
                   if (textChild.type === 'TEXT') {
+                    sig._textPath = sig._mainPath ? sig._mainPath + ' › ' + textChild.name : textChild.name;
                     try {
                       var tbv = textChild.boundVariables || {};
                       sig.textToken = resolveBoundColor(tbv.fills);
-                      if (!sig.textToken && textChild.fills && textChild.fills.length > 0 && textChild.fills[0].color) {
-                        var tc = textChild.fills[0].color;
-                        sig.textHex = '#' + Math.round(tc.r*255).toString(16).padStart(2,'0') + Math.round(tc.g*255).toString(16).padStart(2,'0') + Math.round(tc.b*255).toString(16).padStart(2,'0');
-                      }
+                      if (!sig.textToken) sig.textHex = paintSig(textChild.fills) || undefined;
                     } catch(e) {}
                     break; // First text node is enough
                   }
@@ -1237,18 +1338,135 @@ figma.ui.onmessage = async (msg) => {
               }
         }
 
-        // Check element visibility changes
+        // Top-level layers that are hidden. _visible keeps every child's
+        // visibility so the diff can compare both directions.
         sig.visibilityChanges = {};
+        sig._visible = {};
         if (variant.children) {
           for (var j = 0; j < variant.children.length; j++) {
             var ch = variant.children[j];
             try {
+              sig._visible[ch.name] = ch.visible !== false;
               if (!ch.visible) sig.visibilityChanges[ch.name] = false;
             } catch(e) {}
           }
         }
 
+        // Opacity on the variant itself (a disabled state often lives here,
+        // not on any child).
+        sig.variantOpacity = variant.opacity < 1 ? Math.round(variant.opacity * 100) / 100 : null;
+
+        // Fill and stroke on the variant itself. A button's background usually
+        // sits here while the main layer picked above is its label frame, so
+        // without these a hover that only changes the background diffs as
+        // no change.
+        sig.variantFill = null;
+        sig.variantStroke = null;
+        try {
+          var vbv = variant.boundVariables || {};
+          sig.variantFill = paintSig(variant.fills, vbv.fills);
+          sig.variantStroke = paintSig(variant.strokes, vbv.strokes);
+          var vr = radiusSig(variant);
+          if (vr !== undefined) sig.variantRadius = vr;
+        } catch(e) {}
+        // Non-paint tokens on the variant (padding, gap, size). Diff-only.
+        sig._tokens = boundTokens(variant);
+
+        // Auto-layout on the variant itself, so axes like Alignment or Density
+        // that only change layout don't diff as identical. Diff-only.
+        sig._layout = null;
+        try {
+          if (variant.layoutMode && variant.layoutMode !== 'NONE') {
+            sig._layout = {
+              layoutMode: variant.layoutMode,
+              primaryAxisAlignItems: variant.primaryAxisAlignItems,
+              counterAxisAlignItems: variant.counterAxisAlignItems,
+              itemSpacing: variant.itemSpacing,
+              paddingTop: variant.paddingTop,
+              paddingRight: variant.paddingRight,
+              paddingBottom: variant.paddingBottom,
+              paddingLeft: variant.paddingLeft
+            };
+          }
+        } catch(e) {}
+
+        // Nested layers, keyed by path. State changes often sit below the
+        // first child (a checked radio swaps the icon instance; its vector's
+        // fill token changes), which the fields above never see. Only used
+        // for diffing — stripped from the response.
+        sig._layers = {};
+        var layerCount = 0;
+        async function walkLayers(parent, prefix, depth) {
+          if (!parent.children || depth > 4) return;
+          var parentAuto = parent.layoutMode && parent.layoutMode !== 'NONE';
+          var seen = {};
+          for (var li = 0; li < parent.children.length && layerCount < 300; li++) {
+            var ln = parent.children[li];
+            var nm = ln.name;
+            seen[nm] = (seen[nm] || 0) + 1;
+            if (seen[nm] > 1) nm = nm + '#' + seen[nm];
+            var path = prefix ? prefix + ' › ' + nm : nm;
+            var entry = {};
+            layerCount++;
+            try {
+              var lbv = ln.boundVariables || {};
+              entry.fill = paintSig(ln.fills, lbv.fills);
+              entry.stroke = paintSig(ln.strokes, lbv.strokes);
+              entry.strokeWeight = entry.stroke ? (typeof ln.strokeWeight === 'number' ? ln.strokeWeight : null) : null;
+              entry.opacity = ln.opacity < 1 ? Math.round(ln.opacity * 100) / 100 : null;
+              entry.visible = ln.visible !== false;
+              entry.radius = radiusSig(ln);
+              entry.tokens = boundTokens(ln);
+              // Size always; position only where auto-layout doesn't place
+              // the layer (a tooltip's pointer moving between corners).
+              entry.width = round2(ln.width);
+              entry.height = round2(ln.height);
+              if (!parentAuto || ln.layoutPositioning === 'ABSOLUTE') {
+                entry.x = round2(ln.x);
+                entry.y = round2(ln.y);
+              }
+              entry.rotation = ln.rotation ? round2(ln.rotation) : undefined;
+              if (ln.type === 'ELLIPSE' && ln.arcData) {
+                entry.shape = 'arc ' + round2(ln.arcData.startingAngle) + ' ' + round2(ln.arcData.endingAngle) + ' ' + round2(ln.arcData.innerRadius);
+              } else if (ln.type === 'VECTOR' && ln.vectorPaths) {
+                entry.shape = 'path#' + shortHash(JSON.stringify(ln.vectorPaths));
+              }
+              if (ln.type === 'TEXT') {
+                entry.text = textValue(ln.characters, function(c) { return c.length > 80 ? c.slice(0, 80) + '…' : c; });
+                entry.fontSize = textValue(ln.fontSize, round2);
+                entry.font = textValue(ln.fontName, function(f) { return f.family + ' ' + f.style; });
+                entry.textDecoration = textValue(ln.textDecoration);
+                entry.textCase = textValue(ln.textCase);
+                entry.lineHeight = textValue(ln.lineHeight, unitValue);
+                entry.letterSpacing = textValue(ln.letterSpacing, unitValue);
+              }
+            } catch(e) {}
+            if (ln.type === 'INSTANCE') {
+              try {
+                var mc = await ln.getMainComponentAsync();
+                entry.component = mc ? mc.name : null;
+              } catch(e) {}
+            }
+            sig._layers[path] = entry;
+            await walkLayers(ln, path, depth + 1);
+          }
+        }
+        await walkLayers(variant, '', 0);
+
         return sig;
+      }
+
+      function colorHex(c) {
+        return '#' + Math.round(c.r*255).toString(16).padStart(2,'0') + Math.round(c.g*255).toString(16).padStart(2,'0') + Math.round(c.b*255).toString(16).padStart(2,'0');
+      }
+
+      // Signature as returned to the caller, without the diff-only fields.
+      function publicSignature(sig) {
+        var out = {};
+        for (var k in sig) {
+          if (k.charAt(0) !== '_') out[k] = sig[k];
+        }
+        return out;
       }
 
       // Parse variant property definitions
@@ -1312,25 +1530,51 @@ figma.ui.onmessage = async (msg) => {
       var stateMachine = { states: {}, defaultState: null, cssMapping: {} };
       var defaultSig = null;
 
-      // Find the default variant (first size, default state)
-      for (var di = 0; di < variants.length; di++) {
-        var vName = variants[di].name;
-        if (vName.indexOf('state=default') !== -1 && (sizeAxis ? vName.indexOf(sizeAxis + '=') !== -1 : true)) {
-          // Pick the first default state variant
-          if (!defaultVariant || vName.indexOf('large') !== -1) {
-            defaultVariant = variants[di];
+      // Find the default variant (#121). Start from Figma's own default (the
+      // set's top-left variant). With a state axis, prefer the variant that
+      // matches it on every other axis but is in a resting state. Variant
+      // names are "Axis=Value, ..." in the author's casing, so compare values
+      // case-insensitively.
+      function parseAxes(name) {
+        var out = {};
+        var segs = name.split(',');
+        for (var si = 0; si < segs.length; si++) {
+          var kv = segs[si].split('=');
+          if (kv.length === 2) out[kv[0].trim()] = kv[1].trim();
+        }
+        return out;
+      }
+      var figmaDefault = null;
+      try { figmaDefault = node.defaultVariant || null; } catch (e) {}
+      if (!figmaDefault && variants.length > 0) figmaDefault = variants[0];
+      defaultVariant = figmaDefault;
+      if (stateAxis && figmaDefault) {
+        var restingStates = ['default', 'rest', 'resting', 'enabled', 'idle', 'normal', 'base'];
+        var baseAxes = parseAxes(figmaDefault.name);
+        var currentState = (baseAxes[stateAxis] || '').toLowerCase();
+        if (restingStates.indexOf(currentState) === -1) {
+          for (var di = 0; di < variants.length; di++) {
+            var cand = parseAxes(variants[di].name);
+            var sameOtherAxes = true;
+            for (var bk in baseAxes) {
+              if (bk !== stateAxis && cand[bk] !== baseAxes[bk]) { sameOtherAxes = false; break; }
+            }
+            if (sameOtherAxes && restingStates.indexOf((cand[stateAxis] || '').toLowerCase()) !== -1) {
+              defaultVariant = variants[di];
+              break;
+            }
           }
         }
       }
       if (defaultVariant) {
-        defaultSig = extractSignature(defaultVariant);
+        defaultSig = await extractSignature(defaultVariant);
       }
 
       // Process each variant and compute diff from default
       var variantDiffs = [];
       for (var vdi = 0; vdi < variants.length; vdi++) {
         var variant = variants[vdi];
-        var sig = extractSignature(variant);
+        var sig = await extractSignature(variant);
 
         // Parse variant name to extract axis values
         var axisParts = variant.name.split(', ');
@@ -1352,15 +1596,94 @@ figma.ui.onmessage = async (msg) => {
           if (sig.textToken !== defaultSig.textToken) diff.textToken = sig.textToken || sig.textHex;
           if (sig.opacity !== defaultSig.opacity) diff.opacity = sig.opacity;
           if (JSON.stringify(sig.effects) !== JSON.stringify(defaultSig.effects)) diff.effects = sig.effects;
-          // Visibility changes not in default
-          var dvKeys = Object.keys(defaultSig.visibilityChanges);
-          var svKeys = Object.keys(sig.visibilityChanges);
-          for (var sk = 0; sk < svKeys.length; sk++) {
-            if (!defaultSig.visibilityChanges[svKeys[sk]]) {
+          if (sig.width !== defaultSig.width) diff.width = sig.width;
+          if (sig.height !== defaultSig.height) diff.height = sig.height;
+          if (sig.fillHex !== defaultSig.fillHex && !diff.fillToken) diff.fillHex = sig.fillHex;
+          if (sig.strokeHex !== defaultSig.strokeHex && !diff.strokeToken) diff.strokeHex = sig.strokeHex;
+          if (sig.textHex !== defaultSig.textHex && !diff.textToken) diff.textHex = sig.textHex;
+          if (sig.cornerRadius !== defaultSig.cornerRadius) diff.cornerRadius = sig.cornerRadius === undefined ? null : sig.cornerRadius;
+          if (JSON.stringify(sig.children) !== JSON.stringify(defaultSig.children)) {
+            diff.children = {
+              count: sig.children.length,
+              added: sig.children.filter(function(n) { return defaultSig.children.indexOf(n) === -1; }),
+              removed: defaultSig.children.filter(function(n) { return sig.children.indexOf(n) === -1; })
+            };
+          }
+          // Top-level layers present in both whose visibility differs
+          // (false = hidden in this variant, true = shown here but hidden in
+          // the default).
+          for (var vk in sig._visible) {
+            if (Object.prototype.hasOwnProperty.call(defaultSig._visible, vk) && sig._visible[vk] !== defaultSig._visible[vk]) {
               if (!diff.visibilityChanges) diff.visibilityChanges = {};
-              diff.visibilityChanges[svKeys[sk]] = sig.visibilityChanges[svKeys[sk]];
+              diff.visibilityChanges[vk] = sig._visible[vk];
             }
           }
+          if ((sig._mainPath || defaultSig._mainPath) && sig.variantOpacity !== defaultSig.variantOpacity) diff.variantOpacity = sig.variantOpacity === null ? 1 : sig.variantOpacity;
+          // When both use the variant as the main layer, fillToken/strokeToken
+          // above already report these.
+          if (sig._mainPath || defaultSig._mainPath) {
+            if (sig.variantFill !== defaultSig.variantFill) diff.variantFill = sig.variantFill;
+            if (sig.variantStroke !== defaultSig.variantStroke) diff.variantStroke = sig.variantStroke;
+            if (sig.variantRadius !== defaultSig.variantRadius) diff.variantRadius = sig.variantRadius === undefined ? null : sig.variantRadius;
+          }
+          var tokenDiff = diffTokens(sig._tokens, defaultSig._tokens);
+          if (tokenDiff) diff.tokens = tokenDiff;
+
+          // Nested layer changes, skipping values the fields above already
+          // report so one change isn't listed twice.
+          if (sig._layout || defaultSig._layout) {
+            var la = sig._layout || {};
+            var lb = defaultSig._layout || {};
+            var layoutDiff = null;
+            var layoutKeys = ['layoutMode', 'primaryAxisAlignItems', 'counterAxisAlignItems', 'itemSpacing', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft'];
+            for (var lk = 0; lk < layoutKeys.length; lk++) {
+              if (la[layoutKeys[lk]] !== lb[layoutKeys[lk]]) {
+                if (!layoutDiff) layoutDiff = {};
+                layoutDiff[layoutKeys[lk]] = la[layoutKeys[lk]] === undefined ? null : la[layoutKeys[lk]];
+              }
+            }
+            if (layoutDiff) diff.layout = layoutDiff;
+          }
+
+          var layerProps = ['fill', 'stroke', 'strokeWeight', 'opacity', 'visible', 'component', 'radius', 'width', 'height', 'x', 'y', 'rotation', 'shape', 'text', 'fontSize', 'font', 'textDecoration', 'textCase', 'lineHeight', 'letterSpacing'];
+          // Reported for the main layer by fillToken/strokeToken/opacity/cornerRadius.
+          var mainCovered = { fill: 1, stroke: 1, strokeWeight: 1, opacity: 1, radius: 1 };
+          for (var lp in sig._layers) {
+            var dl = defaultSig._layers[lp];
+            if (!dl) continue;
+            var sl = sig._layers[lp];
+            var isTop = lp.indexOf(' › ') === -1;
+            var ld = null;
+            for (var pi = 0; pi < layerProps.length; pi++) {
+              var prop = layerProps[pi];
+              if (prop === 'visible' && isTop) continue;
+              if (lp === sig._mainPath && mainCovered[prop]) continue;
+              if (lp === sig._textPath && prop === 'fill') continue;
+              if (sl[prop] !== dl[prop]) {
+                if (!ld) ld = {};
+                ld[prop] = sl[prop] === undefined ? null : sl[prop];
+              }
+            }
+            var ltd = diffTokens(sl.tokens, dl.tokens);
+            if (ltd) {
+              if (!ld) ld = {};
+              ld.tokens = ltd;
+            }
+            if (ld) {
+              if (!diff.layers) diff.layers = {};
+              diff.layers[lp] = ld;
+            }
+          }
+          var nestedAdded = [];
+          var nestedRemoved = [];
+          for (var ap2 in sig._layers) {
+            if (ap2.indexOf(' › ') !== -1 && !defaultSig._layers[ap2] && nestedAdded.length < 20) nestedAdded.push(ap2);
+          }
+          for (var rp2 in defaultSig._layers) {
+            if (rp2.indexOf(' › ') !== -1 && !sig._layers[rp2] && nestedRemoved.length < 20) nestedRemoved.push(rp2);
+          }
+          if (nestedAdded.length) diff.layersAdded = nestedAdded;
+          if (nestedRemoved.length) diff.layersRemoved = nestedRemoved;
         }
 
         variantDiffs.push({
@@ -1370,7 +1693,7 @@ figma.ui.onmessage = async (msg) => {
           state: stateValue,
           cssSelector: cssSelector,
           diffFromDefault: Object.keys(diff).length > 0 ? diff : null,
-          signature: sig
+          signature: publicSignature(sig)
         });
 
         // Build CSS mapping
@@ -1384,8 +1707,10 @@ figma.ui.onmessage = async (msg) => {
       }
 
       if (defaultVariant) {
-        stateMachine.defaultState = 'default';
-        stateMachine.defaultSignature = defaultSig;
+        var defaultAxes = parseAxes(defaultVariant.name);
+        stateMachine.defaultState = stateAxis ? (defaultAxes[stateAxis] || 'default') : 'default';
+        stateMachine.defaultVariant = { id: defaultVariant.id, name: defaultVariant.name };
+        stateMachine.defaultSignature = publicSignature(defaultSig);
       }
 
       var result = {
@@ -1428,7 +1753,9 @@ figma.ui.onmessage = async (msg) => {
   // ============================================================================
   else if (msg.type === 'DEEP_GET_COMPONENT') {
     try {
-      var maxDepth = msg.depth || 10;
+      var maxDepth = msg.depth;
+      if (maxDepth === undefined || maxDepth === null) maxDepth = 10;
+      if (maxDepth <= 0) maxDepth = Infinity; // 0 or negative = unlimited depth
       console.log('🌉 [Desktop Bridge] Deep component fetch: ' + msg.nodeId + ' (depth: ' + maxDepth + ')');
 
       var rootNode = await figma.getNodeByIdAsync(msg.nodeId);
@@ -1523,11 +1850,36 @@ figma.ui.onmessage = async (msg) => {
         } catch (e) {}
         if (n.opacity !== undefined && n.opacity < 1) props.opacity = n.opacity;
 
+        // Mixed corner radius -> per-corner radii (full info instead of dropping)
+        try {
+          if (n.cornerRadius === figma.mixed) {
+            props.cornerRadius = 'MIXED';
+            props.cornerRadiuses = {
+              topLeft: n.topLeftRadius,
+              topRight: n.topRightRadius,
+              bottomRight: n.bottomRightRadius,
+              bottomLeft: n.bottomLeftRadius
+            };
+          }
+        } catch (e) {}
+        // Mixed stroke weight -> per-side weights
+        try {
+          if (n.strokeWeight === figma.mixed) {
+            props.strokeWeight = 'MIXED';
+            props.strokeWeights = {
+              top: n.strokeTopWeight,
+              right: n.strokeRightWeight,
+              bottom: n.strokeBottomWeight,
+              left: n.strokeLeftWeight
+            };
+          }
+        } catch (e) {}
+
         // Typography
         if (n.type === 'TEXT') {
           try { props.characters = n.characters; } catch (e) {}
           try { if (n.fontSize !== figma.mixed) props.fontSize = n.fontSize; } catch (e) {}
-          try { if (n.fontName !== figma.mixed) props.fontFamily = n.fontName.family; props.fontStyle = n.fontName.style; } catch (e) {}
+          try { if (n.fontName !== figma.mixed) { props.fontFamily = n.fontName.family; props.fontStyle = n.fontName.style; } } catch (e) {}
           try { if (n.fontWeight !== figma.mixed) props.fontWeight = n.fontWeight; } catch (e) {}
           try { if (n.lineHeight !== figma.mixed) props.lineHeight = n.lineHeight; } catch (e) {}
           try { if (n.letterSpacing !== figma.mixed) props.letterSpacing = n.letterSpacing; } catch (e) {}
@@ -1537,6 +1889,31 @@ figma.ui.onmessage = async (msg) => {
           try { if (n.textTruncation && n.textTruncation !== 'DISABLED') props.textTruncation = n.textTruncation; } catch (e) {}
           try { if (n.textCase && n.textCase !== 'ORIGINAL') props.textCase = n.textCase; } catch (e) {}
           try { if (n.textDecoration && n.textDecoration !== 'NONE') props.textDecoration = n.textDecoration; } catch (e) {}
+
+          // Expand mixed per-character styles into full per-range segments (no info loss).
+          try {
+            var _typoFields = ['fontName','fontSize','fontWeight','textDecoration','textCase','lineHeight','letterSpacing','fills','textStyleId','fillStyleId'];
+            var _anyMixed = false;
+            for (var _ti = 0; _ti < _typoFields.length; _ti++) {
+              try { if (n[_typoFields[_ti]] === figma.mixed) { _anyMixed = true; break; } } catch (e2) {}
+            }
+            if (_anyMixed && typeof n.getStyledTextSegments === 'function') {
+              props.styledSegments = n.getStyledTextSegments(_typoFields).map(function (s) {
+                var o = { characters: s.characters, start: s.start, end: s.end };
+                try { if (s.fontName) { o.fontFamily = s.fontName.family; o.fontStyle = s.fontName.style; } } catch (e3) {}
+                if (s.fontSize !== undefined) o.fontSize = s.fontSize;
+                if (s.fontWeight !== undefined) o.fontWeight = s.fontWeight;
+                if (s.lineHeight !== undefined) o.lineHeight = s.lineHeight;
+                if (s.letterSpacing !== undefined) o.letterSpacing = s.letterSpacing;
+                if (s.textDecoration !== undefined) o.textDecoration = s.textDecoration;
+                if (s.textCase !== undefined) o.textCase = s.textCase;
+                if (s.fills !== undefined) o.fills = s.fills;
+                if (s.textStyleId) o.textStyleId = s.textStyleId;
+                if (s.fillStyleId) o.fillStyleId = s.fillStyleId;
+                return o;
+              });
+            }
+          } catch (e) {}
         }
 
         // Design tokens (resolved to names)
@@ -1662,16 +2039,22 @@ figma.ui.onmessage = async (msg) => {
 
       var result = walkNode(rootNode, 0);
       result._variableMapSize = Object.keys(varNameMap).length;
-      result._maxDepthUsed = maxDepth;
+      result._maxDepthUsed = (maxDepth === Infinity) ? 'unlimited' : maxDepth;
 
-      var resultJson = JSON.stringify(result);
+      // figma.mixed is a Symbol; it cannot cross figma.ui.postMessage
+      // (structuredClone throws "Cannot unwrap symbol"). Serialize with a
+      // replacer that turns any Symbol into the string "MIXED", then send the
+      // parsed (symbol-free) clone instead of the raw node tree.
+      var resultJson = JSON.stringify(result, function (key, val) {
+        return typeof val === 'symbol' ? 'MIXED' : val;
+      });
       console.log('🌉 [Desktop Bridge] Deep component data: ' + Math.round(resultJson.length / 1024) + 'KB, vars resolved: ' + Object.keys(varNameMap).length);
 
       figma.ui.postMessage({
         type: 'DEEP_GET_COMPONENT_RESULT',
         requestId: msg.requestId,
         success: true,
-        data: result
+        data: JSON.parse(resultJson)
       });
 
     } catch (error) {
@@ -1733,6 +2116,8 @@ figma.ui.onmessage = async (msg) => {
 
       // Helper to extract component set data with all variants
       function extractComponentSetData(node) {
+        // The getter recomputes on every access; read it once per set
+        var setPropDefs = node.componentPropertyDefinitions;
         var variantAxes = {};
         var variants = [];
 
@@ -1795,8 +2180,8 @@ figma.ui.onmessage = async (msg) => {
           variantAxes: axes,
           variants: variants,
           defaultVariant: variants.length > 0 ? variants[0] : null,
-          properties: node.componentPropertyDefinitions ? Object.keys(node.componentPropertyDefinitions).map(function(propName) {
-            var propDef = node.componentPropertyDefinitions[propName];
+          properties: setPropDefs ? Object.keys(setPropDefs).map(function(propName) {
+            var propDef = setPropDefs[propName];
             return {
               name: propName,
               type: propDef.type,
@@ -1807,60 +2192,30 @@ figma.ui.onmessage = async (msg) => {
         };
       }
 
-      // Recursively search for components
-      function findComponents(node) {
-        if (!node) return;
-
-        if (node.type === 'COMPONENT_SET') {
-          componentSets.push(extractComponentSetData(node));
-        } else if (node.type === 'COMPONENT') {
-          // Only add standalone components (not variants inside component sets)
-          if (!node.parent || node.parent.type !== 'COMPONENT_SET') {
-            components.push(extractComponentData(node, false));
-          }
-        }
-
-        // Recurse into children — skip unresolvable slot sublayers
-        if (node.children) {
-          node.children.forEach(function(child) {
-            try { findComponents(child); } catch (e) { /* slot sublayer — skip */ }
-          });
-        }
-      }
-
       // Load all pages first (required before accessing children)
       console.log('🌉 [Desktop Bridge] Loading all pages...');
       await figma.loadAllPagesAsync();
 
-      // Process pages in batches with event loop yields to prevent UI freeze
-      // This is critical for large design systems that could otherwise crash
-      var pages = figma.root.children;
-      var PAGE_BATCH_SIZE = 3;  // Process 3 pages at a time
-      var totalPages = pages.length;
-
-      console.log('🌉 [Desktop Bridge] Processing ' + totalPages + ' pages in batches of ' + PAGE_BATCH_SIZE + '...');
-
-      for (var pageIndex = 0; pageIndex < totalPages; pageIndex += PAGE_BATCH_SIZE) {
-        var batchEnd = Math.min(pageIndex + PAGE_BATCH_SIZE, totalPages);
-        var batchPages = [];
-        for (var j = pageIndex; j < batchEnd; j++) {
-          batchPages.push(pages[j]);
-        }
-
-        // Process this batch of pages
-        batchPages.forEach(function(page) {
-          findComponents(page);
-        });
-
-        // Log progress for large files
-        if (totalPages > PAGE_BATCH_SIZE) {
-          console.log('🌉 [Desktop Bridge] Processed pages ' + (pageIndex + 1) + '-' + batchEnd + ' of ' + totalPages + ' (found ' + components.length + ' components so far)');
-        }
-
-        // Yield to event loop between batches to prevent UI freeze and allow cancellation
-        if (batchEnd < totalPages) {
-          await new Promise(function(resolve) { setTimeout(resolve, 0); });
-        }
+      // Native search instead of a JS walk over every node (#120): the walk
+      // crossed into the Plugin API for each of the file's nodes, including
+      // every layer inside every instance (89k nodes: 1.7s vs 0.13s here, and
+      // far worse on heavier files).
+      var found = figma.root.findAllWithCriteria({ types: ['COMPONENT_SET', 'COMPONENT'] });
+      console.log('🌉 [Desktop Bridge] Found ' + found.length + ' component nodes; extracting...');
+      for (var fi = 0; fi < found.length; fi++) {
+        var fnode = found[fi];
+        try {
+          if (fnode.type === 'COMPONENT_SET') {
+            componentSets.push(extractComponentSetData(fnode));
+          } else if (!fnode.parent || fnode.parent.type !== 'COMPONENT_SET') {
+            // Standalone components only (variants are reported under their set)
+            components.push(extractComponentData(fnode, false));
+          }
+        } catch (e) { /* unresolvable slot sublayer — skip */ }
+        // No setTimeout yields here: plugin timers are throttled when Figma is
+        // in the background (up to ~1/min under Chromium's intensive
+        // throttling), so a handful of yields turned a ~1.5s extraction into
+        // the 300s timeout reported in #120.
       }
 
       console.log('🌉 [Desktop Bridge] Found ' + components.length + ' components and ' + componentSets.length + ' component sets');
@@ -3937,7 +4292,7 @@ figma.ui.onmessage = async (msg) => {
   // ============================================================================
   else if (msg.type === 'GET_FILE_INFO') {
     try {
-      var selection = figma.currentPage.selection;
+      var selectionSnapshot = getSelectionSnapshot();
       figma.ui.postMessage({
         type: 'GET_FILE_INFO_RESULT',
         requestId: msg.requestId,
@@ -3947,7 +4302,10 @@ figma.ui.onmessage = async (msg) => {
           fileKey: figma.fileKey || null,
           currentPage: figma.currentPage.name,
           currentPageId: figma.currentPage.id,
-          selectionCount: selection ? selection.length : 0,
+          selectionCount: selectionSnapshot.count,
+          // Full snapshot so the server knows the selection on connect, not
+          // only after the next selectionchange event (issue #156).
+          selection: selectionSnapshot,
           pluginVersion: PLUGIN_VERSION,
           editorType: __editorType
         }
@@ -4143,6 +4501,13 @@ figma.ui.onmessage = async (msg) => {
         return '#' + rr.toUpperCase() + gg.toUpperCase() + bb.toUpperCase();
       }
 
+      // Effective alpha of a paint: paint opacity x color alpha.
+      function lintPaintAlpha(p) {
+        var o = (p && p.opacity !== undefined) ? p.opacity : 1;
+        var a = (p && p.color && p.color.a !== undefined) ? p.color.a : 1;
+        return o * a;
+      }
+
       // Walk up ancestors to find nearest solid fill background color
       function lintGetEffectiveBg(node) {
         var current = node.parent;
@@ -4152,7 +4517,8 @@ figma.ui.onmessage = async (msg) => {
               // Iterate reverse (last = topmost visible fill in Figma's stack)
               for (var fi = current.fills.length - 1; fi >= 0; fi--) {
                 var fill = current.fills[fi];
-                if (fill.type === 'SOLID' && fill.visible !== false) {
+                // A transparent fill (0% opacity) paints nothing — keep looking up.
+                if (fill.type === 'SOLID' && fill.visible !== false && lintPaintAlpha(fill) >= 0.1) {
                   var opacity = (fill.opacity !== undefined) ? fill.opacity : 1;
                   return { r: fill.color.r, g: fill.color.g, b: fill.color.b, opacity: opacity };
                 }
@@ -4224,13 +4590,16 @@ figma.ui.onmessage = async (msg) => {
         'wcag': [
           'wcag-contrast', 'wcag-target-size',
           'wcag-non-text-contrast', 'wcag-color-only', 'wcag-focus-indicator',
-          'wcag-image-alt', 'wcag-heading-hierarchy', 'wcag-reflow', 'wcag-reading-order',
-          'wcag-disabled-no-context'
+          'wcag-image-alt', 'wcag-heading-hierarchy', 'wcag-reflow', 'wcag-reading-order'
         ],
         // Readability best practices — useful hints, NOT WCAG conformance failures.
         // Opt in with rules: ['best-practice'] (or ['all']); excluded from the default set.
+        // 'wcag-disabled-no-context' is a documentation hint for component sets: a
+        // library variant can't know WHY a control is disabled (only the screen using it
+        // can), and native `disabled` conforms to WCAG. So it's a best practice, not AA.
         'best-practice': [
-          'wcag-text-size', 'wcag-line-height', 'wcag-letter-spacing', 'wcag-paragraph-spacing'
+          'wcag-text-size', 'wcag-line-height', 'wcag-letter-spacing', 'wcag-paragraph-spacing',
+          'wcag-disabled-no-context'
         ],
         'design-system': ['hardcoded-color', 'no-text-style', 'default-name', 'detached-component', 'token-misuse'],
         'layout': ['no-autolayout', 'empty-container']
@@ -4248,7 +4617,7 @@ figma.ui.onmessage = async (msg) => {
         'wcag-heading-hierarchy': 'warning',
         'wcag-reflow': 'warning',
         'wcag-reading-order': 'warning',
-        'wcag-disabled-no-context': 'warning',
+        'wcag-disabled-no-context': 'info',
         'wcag-line-height': 'info',
         'wcag-paragraph-spacing': 'info',
         'token-misuse': 'warning',
@@ -4275,7 +4644,7 @@ figma.ui.onmessage = async (msg) => {
         'wcag-heading-hierarchy': 'a',   // 1.3.1 Info and Relationships — Level A
         'wcag-reflow': 'aa',            // 1.4.10 Reflow — Level AA
         'wcag-reading-order': 'a',       // 1.3.2 Meaningful Sequence — Level A
-        'wcag-disabled-no-context': 'aa', // 4.1.2 Name, Role, Value — disabled elements need ARIA context
+        'wcag-disabled-no-context': 'best-practice', // documentation hint; native disabled conforms
         'token-misuse': 'design-system',
         'hardcoded-color': 'design-system',
         'no-text-style': 'design-system',
@@ -4299,7 +4668,7 @@ figma.ui.onmessage = async (msg) => {
         'wcag-heading-hierarchy': 'Heading levels skip a level (e.g., H1 followed by H3). Use H1 through H6 sequentially without skipping levels (WCAG 1.3.1)',
         'wcag-reflow': 'Frame uses fixed positioning without auto-layout. Content must support 400% zoom on 1280px viewport (equivalent to 320px minimum width) without horizontal scrolling or loss of content (WCAG 1.4.10)',
         'wcag-reading-order': 'Visual position of elements does not match layer order. Keyboard navigation and screen reader order must follow a logical sequence (WCAG 1.3.2)',
-        'wcag-disabled-no-context': 'Disabled variant has no tooltip, helper text, or annotation explaining why the element is disabled. Use aria-disabled (not HTML disabled) to keep the element focusable for screen readers, and add a tooltip so all users understand the disabled reason.',
+        'wcag-disabled-no-context': 'Component set has disabled variants but its description gives no guidance on telling users why a control is disabled (helper text or a tooltip where it is used). Best practice, not a WCAG failure.',
         'token-misuse': 'Variable name prefix does not match its usage context (e.g., a bg/* token used as a text fill, or a text/* token used as a background). This may cause contrast issues and indicates a misbound token.',
         'hardcoded-color': 'Fill color is not bound to a variable or style',
         'no-text-style': 'Text node is not using a text style',
@@ -4310,7 +4679,81 @@ figma.ui.onmessage = async (msg) => {
       };
 
       var defaultNameRegex = /^(Frame|Rectangle|Ellipse|Line|Text|Group|Component|Instance|Vector|Polygon|Star|Section)(\s+\d+)?$/;
-      var interactiveNameRegex = /button|link|input|checkbox|radio|switch|toggle|tab|menu-item/i;
+      // Whole words only ("tab" must not match "table"); camelCase is split first
+      // so "IconButton" / "TextInput" still count.
+      var interactiveNameRegex = /\b(button|link|input|checkbox|radio|switch|toggle|tabs?|menu[- ]?item)s?\b/i;
+      function lintNameWords(name) {
+        return String(name).replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_]+/g, ' ');
+      }
+
+      // Is this layer itself interactive? For BEM-style names ("al-c-input__footer")
+      // only the element part counts — "footer" isn't a control just because it
+      // lives inside an input block.
+      function lintIsInteractiveName(name) {
+        if (typeof name !== 'string') return false;
+        var el = name.indexOf('__') >= 0 ? name.slice(name.lastIndexOf('__') + 2) : name;
+        return interactiveNameRegex.test(lintNameWords(el));
+      }
+
+      // Inside a disabled/inactive state? WCAG 1.4.3 and 1.4.11 exempt inactive UI
+      // components from contrast. A state is a variant named like "State=Disabled", or an
+      // instance whose variant properties select one.
+      var lintDisabledValue = /^(disabled|inactive)$/i;
+      function lintIsDisabledState(node) {
+        var p = node;
+        while (p && p.type !== 'PAGE') {
+          try {
+            if (p.type === 'COMPONENT' && p.parent && p.parent.type === 'COMPONENT_SET') {
+              var parts = String(p.name).split(',');
+              for (var dpi = 0; dpi < parts.length; dpi++) {
+                var kv = parts[dpi].split('=');
+                var val = (kv[1] || kv[0] || '').trim();
+                if (lintDisabledValue.test(val) || (/disabled|inactive/i.test(kv[0]) && /^(true|yes|on)$/i.test(val))) return true;
+              }
+            }
+            if (p.type === 'INSTANCE' && p.variantProperties) {
+              for (var vk in p.variantProperties) {
+                var vv = String(p.variantProperties[vk]);
+                if (lintDisabledValue.test(vv) || (/disabled|inactive/i.test(vk) && /^(true|yes|on)$/i.test(vv))) return true;
+              }
+            }
+          } catch (e) { /* skip */ }
+          if (p === rootNode) break;
+          p = p.parent;
+        }
+        return false;
+      }
+
+      // The outermost interactive layer is the target; its interactive descendants
+      // (the box inside a checkbox, its label) are part of the same target.
+      // Only an actual control can absorb its descendants as one target: an
+      // instance/component whose name is a control word — never a grouping
+      // container ("Radio group", "Button bar", "Tabs", "Data Table").
+      var lintControlWordRegex = /\b(button|link|input|checkbox|radio|switch|toggle|tab|menu-item)\b/i;
+      var lintGroupWordRegex = /\b(group|groups|bar|list|set|container|wrapper|form|toolbar|tabs|table|stack|row|column|section|panel)\b/i;
+      function lintIsControlNode(n) {
+        if (n.type !== 'INSTANCE' && n.type !== 'COMPONENT' && n.type !== 'COMPONENT_SET') return false;
+        // Variant components are named "Checkbox / State=…" or "State=…"; use the set's name.
+        var nm = n.name;
+        if (n.type === 'COMPONENT' && n.parent && n.parent.type === 'COMPONENT_SET') nm = n.parent.name;
+        var words = String(nm).split('/')[0].replace(/([a-z])([A-Z])/g, '$1 $2');
+        return lintControlWordRegex.test(words) && !lintGroupWordRegex.test(words);
+      }
+      function lintHasInteractiveAncestor(node) {
+        // Includes the lint root: linting a single control (a Checkbox) must not
+        // treat its inner control-named parts as separate targets.
+        var p = node.parent;
+        while (p && p.type !== 'PAGE') {
+          // A component set's variants are separate targets, so the set never absorbs them.
+          if (p === rootNode && p.type === 'COMPONENT_SET') break;
+          try { if (lintIsControlNode(p)) return true; } catch (e) { return false; }
+          if (p === rootNode) break;
+          p = p.parent;
+        }
+        return false;
+      }
+      var lintTargets = [];          // every outermost interactive target: { id, box }
+      var lintTargetCandidates = []; // undersized ones, judged after the walk (spacing exception)
 
       // ---- Additional helpers for new WCAG rules ----
 
@@ -4320,7 +4763,7 @@ figma.ui.onmessage = async (msg) => {
           var fills = node.fills;
           if (fills && fills.length > 0) {
             for (var i = fills.length - 1; i >= 0; i--) {
-              if (fills[i].type === 'SOLID' && fills[i].visible !== false) {
+              if (fills[i].type === 'SOLID' && fills[i].visible !== false && lintPaintAlpha(fills[i]) >= 0.1) {
                 return { r: fills[i].color.r, g: fills[i].color.g, b: fills[i].color.b };
               }
             }
@@ -4335,7 +4778,7 @@ figma.ui.onmessage = async (msg) => {
           var strokes = node.strokes;
           if (strokes && strokes.length > 0) {
             for (var i = strokes.length - 1; i >= 0; i--) {
-              if (strokes[i].type === 'SOLID' && strokes[i].visible !== false) {
+              if (strokes[i].type === 'SOLID' && strokes[i].visible !== false && lintPaintAlpha(strokes[i]) >= 0.1) {
                 return { r: strokes[i].color.r, g: strokes[i].color.g, b: strokes[i].color.b };
               }
             }
@@ -4495,7 +4938,7 @@ figma.ui.onmessage = async (msg) => {
         // ---- WCAG checks ----
 
         // wcag-contrast: TEXT nodes
-        if (activeRuleSet['wcag-contrast'] && nodeType === 'TEXT' && !truncated) {
+        if (activeRuleSet['wcag-contrast'] && nodeType === 'TEXT' && !truncated && !lintIsDisabledState(node)) {
           try {
             var fills = node.fills;
             if (fills && fills.length > 0) {
@@ -4559,21 +5002,13 @@ figma.ui.onmessage = async (msg) => {
         // wcag-target-size: Interactive elements < 24x24
         if (activeRuleSet['wcag-target-size'] && !isPage && !isSection && !truncated) {
           try {
-            if ((nodeType === 'FRAME' || nodeType === 'COMPONENT' || nodeType === 'INSTANCE' || nodeType === 'COMPONENT_SET') && interactiveNameRegex.test(nodeName)) {
+            if ((nodeType === 'FRAME' || nodeType === 'COMPONENT' || nodeType === 'INSTANCE' || nodeType === 'COMPONENT_SET') && lintIsInteractiveName(nodeName) && !lintGroupWordRegex.test(String(nodeName).replace(/([a-z])([A-Z])/g, '$1 $2')) && !lintHasInteractiveAncestor(node)) {
               var tw = node.width;
               var th = node.height;
+              var tbox = node.absoluteBoundingBox;
+              if (tbox) lintTargets.push({ id: nodeId, box: tbox });
               if ((typeof tw === 'number' && tw < 24) || (typeof th === 'number' && th < 24)) {
-                if (totalFindings < maxFindings) {
-                  findings['wcag-target-size'].push({
-                    id: nodeId,
-                    name: nodeName,
-                    width: tw,
-                    height: th
-                  });
-                  totalFindings++;
-                } else {
-                  truncated = true;
-                }
+                lintTargetCandidates.push({ id: nodeId, name: nodeName, width: tw, height: th, box: tbox });
               }
             }
           } catch (e) { /* slot sublayer */ }
@@ -4609,48 +5044,38 @@ figma.ui.onmessage = async (msg) => {
           } catch (e) { /* slot sublayer or mixed */ }
         }
 
-        // wcag-non-text-contrast: UI components need 3:1 against adjacent color (WCAG 1.4.11)
-        if (activeRuleSet['wcag-non-text-contrast'] && !isPage && !isSection && !truncated) {
+        // wcag-non-text-contrast: UI components need 3:1 against adjacent color (WCAG 1.4.11).
+        // The criterion is about the visual information that IDENTIFIES the control:
+        // a field whose border meets 3:1 passes even if its fill is close to the page.
+        if (activeRuleSet['wcag-non-text-contrast'] && !isPage && !isSection && !truncated && !lintIsDisabledState(node)) {
           try {
-            if ((nodeType === 'FRAME' || nodeType === 'COMPONENT' || nodeType === 'INSTANCE' || nodeType === 'COMPONENT_SET') && interactiveNameRegex.test(nodeName)) {
+            if ((nodeType === 'FRAME' || nodeType === 'COMPONENT' || nodeType === 'INSTANCE' || nodeType === 'COMPONENT_SET') && lintIsInteractiveName(nodeName)) {
               var uiFill = lintGetNodeFillColor(node);
               var uiStroke = lintGetNodeStrokeColor(node);
               var uiBg = lintGetEffectiveBg(node);
-              // Check fill against background
-              if (uiFill) {
-                var uiRatio = lintContrastRatio(uiFill.r, uiFill.g, uiFill.b, uiBg.r, uiBg.g, uiBg.b);
-                if (uiRatio < 3.0) {
-                  if (totalFindings < maxFindings) {
-                    findings['wcag-non-text-contrast'].push({
-                      id: nodeId,
-                      name: nodeName,
-                      ratio: uiRatio.toFixed(1) + ':1',
-                      required: '3.0:1',
-                      component: lintRgbToHex(uiFill.r, uiFill.g, uiFill.b),
-                      bg: lintRgbToHex(uiBg.r, uiBg.g, uiBg.b),
-                      element: 'fill'
-                    });
-                    totalFindings++;
-                  } else { truncated = true; }
-                }
-              }
-              // Check stroke/border against background
-              if (uiStroke && !truncated) {
-                var strokeRatio = lintContrastRatio(uiStroke.r, uiStroke.g, uiStroke.b, uiBg.r, uiBg.g, uiBg.b);
-                if (strokeRatio < 3.0) {
-                  if (totalFindings < maxFindings) {
-                    findings['wcag-non-text-contrast'].push({
-                      id: nodeId,
-                      name: nodeName,
-                      ratio: strokeRatio.toFixed(1) + ':1',
-                      required: '3.0:1',
-                      component: lintRgbToHex(uiStroke.r, uiStroke.g, uiStroke.b),
-                      bg: lintRgbToHex(uiBg.r, uiBg.g, uiBg.b),
-                      element: 'stroke'
-                    });
-                    totalFindings++;
-                  } else { truncated = true; }
-                }
+              var fillRatio = uiFill ? lintContrastRatio(uiFill.r, uiFill.g, uiFill.b, uiBg.r, uiBg.g, uiBg.b) : 0;
+              var strokeRatio = uiStroke ? lintContrastRatio(uiStroke.r, uiStroke.g, uiStroke.b, uiBg.r, uiBg.g, uiBg.b) : 0;
+              if ((uiFill || uiStroke) && fillRatio < 3.0 && strokeRatio < 3.0) {
+                // Either side reaching 3:1 passes, so report the side CLOSEST to passing:
+                // raising that one is the smallest fix. Both ratios are reported too.
+                var useStroke = strokeRatio >= fillRatio && uiStroke;
+                var closest = useStroke ? uiStroke : uiFill;
+                if (totalFindings < maxFindings) {
+                  findings['wcag-non-text-contrast'].push({
+                    id: nodeId,
+                    name: nodeName,
+                    ratio: (useStroke ? strokeRatio : fillRatio).toFixed(1) + ':1',
+                    required: '3.0:1',
+                    component: lintRgbToHex(closest.r, closest.g, closest.b),
+                    bg: lintRgbToHex(uiBg.r, uiBg.g, uiBg.b),
+                    element: useStroke ? 'stroke' : 'fill',
+                    elementIs: 'closest to passing (raising it to 3:1 fixes this)',
+                    fillRatio: uiFill ? fillRatio.toFixed(1) + ':1' : null,
+                    strokeRatio: uiStroke ? strokeRatio.toFixed(1) + ':1' : null,
+                    note: 'Neither the fill (' + fillRatio.toFixed(1) + ':1) nor the border (' + strokeRatio.toFixed(1) + ':1) reaches 3:1 against the background, so nothing identifies the control.'
+                  });
+                  totalFindings++;
+                } else { truncated = true; }
               }
             }
           } catch (e) { /* slot sublayer */ }
@@ -4703,23 +5128,20 @@ figma.ui.onmessage = async (msg) => {
         }
 
         // wcag-focus-indicator: Interactive components missing focus variant (WCAG 2.4.7)
+        // The ring is often a child layer ("Focus Ring"), so indicators are looked for on
+        // the variant AND its layers, every focus variant is checked, and an indicator only
+        // counts if it isn't also on the matching non-focus variant (a ring that's always
+        // there doesn't show focus).
         if (activeRuleSet['wcag-focus-indicator'] && nodeType === 'COMPONENT_SET' && !truncated) {
           try {
-            if (interactiveNameRegex.test(nodeName)) {
-              var hasFocusVariant = false;
-              var focusVariantNode = null;
-              var csVariants = node.children;
-              if (csVariants) {
-                for (var fvi = 0; fvi < csVariants.length; fvi++) {
-                  var fvName = csVariants[fvi].name.toLowerCase();
-                  if (/focus|focused/.test(fvName)) {
-                    hasFocusVariant = true;
-                    focusVariantNode = csVariants[fvi];
-                    break;
-                  }
-                }
+            // Containers ("Checkbox Group", "Tabs") don't take focus; their items do.
+            if (interactiveNameRegex.test(lintNameWords(nodeName)) && !lintGroupWordRegex.test(lintNameWords(nodeName))) {
+              var csVariants = node.children || [];
+              var focusVariants = [];
+              for (var fvi = 0; fvi < csVariants.length; fvi++) {
+                if (/focus/i.test(csVariants[fvi].name)) focusVariants.push(csVariants[fvi]);
               }
-              if (!hasFocusVariant) {
+              if (focusVariants.length === 0) {
                 if (totalFindings < maxFindings) {
                   findings['wcag-focus-indicator'].push({
                     id: nodeId,
@@ -4729,35 +5151,77 @@ figma.ui.onmessage = async (msg) => {
                   });
                   totalFindings++;
                 } else { truncated = true; }
-              } else if (focusVariantNode) {
-                // Check if focus variant has a visible stroke/border (focus ring)
-                var focusStroke = lintGetNodeStrokeColor(focusVariantNode);
-                var hasFocusEffect = false;
-                try {
-                  var effects = focusVariantNode.effects;
-                  if (effects) {
-                    for (var ei = 0; ei < effects.length; ei++) {
-                      if (effects[ei].visible !== false && (effects[ei].type === 'DROP_SHADOW' || effects[ei].type === 'INNER_SHADOW')) {
-                        hasFocusEffect = true;
-                        break;
+              } else {
+                // Visible strokes and shadows on a variant and its layers, keyed by layer path.
+                var lintIndicatorSignature = function (variant) {
+                  var sig = {};
+                  var stack = [{ n: variant, path: '' }];
+                  var count = 0;
+                  while (stack.length && count < 400) {
+                    var it = stack.pop(); count++;
+                    var nd = it.n;
+                    if (nd.visible === false) continue;
+                    try {
+                      var strokes = nd.strokes;
+                      var sw = typeof nd.strokeWeight === 'number' ? nd.strokeWeight : 1;
+                      if (strokes && strokes.length && sw > 0) {
+                        for (var si = 0; si < strokes.length; si++) {
+                          if (strokes[si].visible !== false && lintPaintAlpha(strokes[si]) >= 0.1) {
+                            var sc = strokes[si].color || {};
+                            sig[it.path + '|stroke|' + sw + '|' + [sc.r, sc.g, sc.b].map(function (x) { return Math.round((x || 0) * 255); }).join(',')] = true;
+                          }
+                        }
                       }
+                    } catch (e) { /* mixed */ }
+                    try {
+                      var efs = nd.effects;
+                      if (efs) for (var efi = 0; efi < efs.length; efi++) {
+                        if (efs[efi].visible !== false && (efs[efi].type === 'DROP_SHADOW' || efs[efi].type === 'INNER_SHADOW')) sig[it.path + '|effect|' + efs[efi].type + '|' + (efs[efi].spread || 0)] = true;
+                      }
+                    } catch (e) { /* skip */ }
+                    if ('children' in nd && nd.type !== 'INSTANCE') {
+                      for (var ci = 0; ci < nd.children.length; ci++) stack.push({ n: nd.children[ci], path: it.path + '/' + nd.children[ci].name });
+                    } else if (nd.type === 'INSTANCE' && nd.children) {
+                      for (var ii = 0; ii < nd.children.length; ii++) stack.push({ n: nd.children[ii], path: it.path + '/' + nd.children[ii].name });
                     }
                   }
-                } catch (e) { /* skip */ }
-                if (!focusStroke && !hasFocusEffect) {
-                  if (totalFindings < maxFindings) {
-                    findings['wcag-focus-indicator'].push({
-                      id: focusVariantNode.id,
-                      name: nodeName + ' / ' + focusVariantNode.name,
-                      issue: 'no-visible-indicator',
-                      suggestion: 'Focus variant exists but has no visible border, outline, or shadow for the focus indicator'
-                    });
-                    totalFindings++;
-                  } else { truncated = true; }
+                  return sig;
+                };
+                var byName = {};
+                for (var bi = 0; bi < csVariants.length; bi++) byName[csVariants[bi].name.toLowerCase()] = csVariants[bi];
+                for (var fi = 0; fi < focusVariants.length; fi++) {
+                  var fv = focusVariants[fi];
+                  var fSig = lintIndicatorSignature(fv);
+                  var counterpart = null;
+                  var restWords = ['default', 'rest', 'enabled', 'idle', 'normal', 'none', 'off'];
+                  for (var rw = 0; rw < restWords.length && !counterpart; rw++) {
+                    var candidateName = fv.name.toLowerCase().replace(/focus(ed)?(-visible)?/i, restWords[rw]);
+                    if (byName[candidateName] && byName[candidateName] !== fv) counterpart = byName[candidateName];
+                  }
+                  var hasIndicator = false;
+                  if (counterpart) {
+                    var cSig = lintIndicatorSignature(counterpart);
+                    for (var key in fSig) { if (!cSig[key]) { hasIndicator = true; break; } }
+                  } else {
+                    for (var k2 in fSig) { hasIndicator = true; break; }
+                  }
+                  if (!hasIndicator) {
+                    if (totalFindings < maxFindings) {
+                      findings['wcag-focus-indicator'].push({
+                        id: fv.id,
+                        name: nodeName + ' / ' + fv.name,
+                        issue: 'no-visible-indicator',
+                        suggestion: counterpart
+                          ? 'This focus variant looks the same as "' + counterpart.name + '": add a visible focus ring, outline or shadow that the non-focus state doesn\'t have.'
+                          : 'Focus variant has no visible border, outline or shadow on it or its layers.'
+                      });
+                      totalFindings++;
+                    } else { truncated = true; }
+                  }
                 }
               }
             }
-          } catch (e) { /* slot sublayer */ }
+          } catch (e) { /* skip */ }
         }
 
         // wcag-letter-spacing: Negative letter spacing (WCAG 1.4.12)
@@ -4915,14 +5379,21 @@ figma.ui.onmessage = async (msg) => {
               // Only check non-auto-layout frames (auto-layout enforces order)
               if (!roLayoutMode || roLayoutMode === 'NONE') {
                 // Collect children y positions (for vertical reading order)
+                // Only layers that carry content are read: text, instances, or frames
+                // holding text. Shapes, rings and outlines are decoration.
                 var childPositions = [];
                 for (var roi = 0; roi < node.children.length; roi++) {
                   try {
+                    var roc = node.children[roi];
+                    if (roc.visible === false) continue;
+                    var roHasContent = roc.type === 'TEXT' || roc.type === 'INSTANCE' ||
+                      ('findOne' in roc && !!roc.findOne(function (d) { return d.type === 'TEXT'; }));
+                    if (!roHasContent) continue;
                     childPositions.push({
-                      index: roi,
-                      y: node.children[roi].y,
-                      x: node.children[roi].x,
-                      name: node.children[roi].name
+                      index: childPositions.length,
+                      y: roc.y,
+                      x: roc.x,
+                      name: roc.name
                     });
                   } catch (e) { /* skip */ }
                 }
@@ -5002,19 +5473,21 @@ figma.ui.onmessage = async (msg) => {
                     var hasDisabledAnnotation = false;
                     try {
                       var csDesc = (node.description || '').toLowerCase();
-                      if (/disabled.*tooltip|disabled.*helper|disabled.*hint|aria-disabled|why.*disabled|disabled.*reason/i.test(csDesc)) {
+                      if (/disabled[\s\S]*(tooltip|helper|hint|explain|reason)|aria-disabled|why[\s\S]*disabled/i.test(csDesc)) {
                         hasDisabledAnnotation = true;
                       }
                     } catch (e) { /* skip */ }
                     if (!hasContextChild && !hasDisabledAnnotation) {
+                      // Once per component set, not once per disabled variant.
                       if (totalFindings < maxFindings) {
                         findings['wcag-disabled-no-context'].push({
-                          id: dcVariant.id,
-                          name: nodeName + ' / ' + dcVariant.name,
-                          suggestion: 'Disabled elements should remain focusable (use aria-disabled, not HTML disabled). Add a tooltip or helper text explaining why the element is disabled so screen reader users understand the context.'
+                          id: nodeId,
+                          name: nodeName,
+                          suggestion: 'Add guidance to the component description on explaining a disabled state where the component is used (helper text, or a tooltip on an aria-disabled control).'
                         });
                         totalFindings++;
                       } else { truncated = true; }
+                      break;
                     }
                   }
                 } catch (e) { /* skip variant */ }
@@ -5239,6 +5712,41 @@ figma.ui.onmessage = async (msg) => {
 
       // ---- Execute walk ----
       walkNode(rootNode, 0);
+
+      // ---- Post-walk: target size with the WCAG 2.5.8 spacing exception ----
+      // An undersized target passes when a 24px circle centred on it intersects no
+      // other target and no other undersized target's circle.
+      if (activeRuleSet['wcag-target-size'] && lintTargetCandidates.length) {
+        var distToBox = function (cx, cy, b) {
+          var dx = Math.max(b.x - cx, 0, cx - (b.x + b.width));
+          var dy = Math.max(b.y - cy, 0, cy - (b.y + b.height));
+          return Math.sqrt(dx * dx + dy * dy);
+        };
+        for (var tci = 0; tci < lintTargetCandidates.length; tci++) {
+          var cand = lintTargetCandidates[tci];
+          var spaced = false;
+          if (cand.box) {
+            var ccx = cand.box.x + cand.box.width / 2, ccy = cand.box.y + cand.box.height / 2;
+            spaced = true;
+            for (var oti = 0; oti < lintTargets.length && spaced; oti++) {
+              var ot = lintTargets[oti];
+              if (ot.id === cand.id) continue;
+              if (distToBox(ccx, ccy, ot.box) < 12) spaced = false;
+            }
+            for (var oci = 0; oci < lintTargetCandidates.length && spaced; oci++) {
+              var oc = lintTargetCandidates[oci];
+              if (oc.id === cand.id || !oc.box) continue;
+              var ocx = oc.box.x + oc.box.width / 2, ocy = oc.box.y + oc.box.height / 2;
+              if (Math.sqrt((ccx - ocx) * (ccx - ocx) + (ccy - ocy) * (ccy - ocy)) < 24) spaced = false;
+            }
+          }
+          if (spaced) continue;
+          if (totalFindings < maxFindings) {
+            findings['wcag-target-size'].push({ id: cand.id, name: cand.name, width: cand.width, height: cand.height, note: 'Under 24x24 and too close to another target for the spacing exception.' });
+            totalFindings++;
+          } else { truncated = true; break; }
+        }
+      }
 
       // ---- Post-walk: heading hierarchy validation ----
       if (activeRuleSet['wcag-heading-hierarchy'] && headingSequence.length >= 2 && !truncated) {
@@ -7220,6 +7728,47 @@ figma.ui.onmessage = async (msg) => {
   }
 };
 
+// Snapshot of the current selection, in the SelectionInfo shape the server
+// stores. Sent on every selectionchange and in GET_FILE_INFO (on connect).
+function getSelectionSnapshot() {
+  var selection = figma.currentPage.selection;
+  var selectedNodes = [];
+  for (var i = 0; i < Math.min(selection.length, 50); i++) {
+    try {
+      var node = selection[i];
+      selectedNodes.push({
+        id: node.id,
+        name: node.name,
+        type: node.type,
+        width: node.width,
+        height: node.height
+      });
+    } catch (e) {
+      // Slot sublayers and table cells may not be fully resolvable —
+      // accessing .name throws "does not exist" for these node types.
+      // Skip silently rather than crashing the plugin.
+    }
+  }
+  return {
+    nodes: selectedNodes,
+    count: selection.length,
+    page: figma.currentPage.name,
+    timestamp: Date.now()
+  };
+}
+
+// Selection change listener — tracks what the user has selected in Figma.
+// Registered right away, not after loadAllPagesAsync() like the listeners
+// below: selectionchange does not need all pages loaded, and a change made
+// while pages load would otherwise be lost (the FILE_INFO snapshot may
+// already have been sent).
+figma.on('selectionchange', function() {
+  figma.ui.postMessage({
+    type: 'SELECTION_CHANGE',
+    data: getSelectionSnapshot()
+  });
+});
+
 // ============================================================================
 // DOCUMENT CHANGE LISTENER - Forward change events for cache invalidation
 // Fires when variables, styles, or nodes change (by any means — user edits, API, etc.)
@@ -7304,37 +7853,6 @@ figma.loadAllPagesAsync().then(function() {
       });
     }
   });
-  // Selection change listener — tracks what the user has selected in Figma
-  figma.on('selectionchange', function() {
-    var selection = figma.currentPage.selection;
-    var selectedNodes = [];
-    for (var i = 0; i < Math.min(selection.length, 50); i++) {
-      try {
-        var node = selection[i];
-        selectedNodes.push({
-          id: node.id,
-          name: node.name,
-          type: node.type,
-          width: node.width,
-          height: node.height
-        });
-      } catch (e) {
-        // Slot sublayers and table cells may not be fully resolvable —
-        // accessing .name throws "does not exist" for these node types.
-        // Skip silently rather than crashing the plugin.
-      }
-    }
-    figma.ui.postMessage({
-      type: 'SELECTION_CHANGE',
-      data: {
-        nodes: selectedNodes,
-        count: selection.length,
-        page: figma.currentPage.name,
-        timestamp: Date.now()
-      }
-    });
-  });
-
   // Page change listener — tracks which page the user is viewing
   figma.on('currentpagechange', function() {
     figma.ui.postMessage({
@@ -7347,7 +7865,7 @@ figma.loadAllPagesAsync().then(function() {
     });
   });
 
-  console.log('🌉 [Desktop Bridge] Document change, selection, and page listeners registered');
+  console.log('🌉 [Desktop Bridge] Document change and page listeners registered');
 }).catch(function(err) {
   console.warn('🌉 [Desktop Bridge] Could not register event listeners:', err);
 });

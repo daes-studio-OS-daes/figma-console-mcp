@@ -162,6 +162,25 @@ This guide shows real-world scenarios for using Figma Console MCP in your workfl
 
 ---
 
+### Scenario 10b: Connect Components to Code with Code Connect
+
+**Your situation:** Dev Mode and AI-generated code should use your real React components, not markup recreated from the design.
+
+**What to say:**
+
+```
+"Connect the Button component set to src/components/Button.tsx with Code Connect, audit it, and do a publish dry run"
+```
+
+**What happens:**
+1. `figma_generate_code_connect` reads the Button's Figma properties and the code component's props, maps them (`Size=Large` → `size="lg"`), and shows the mapping and anything unmatched before writing `Button.figma.ts`
+2. `figma_audit_code_connect` checks coverage and drift against the library
+3. `figma_publish_code_connect` runs a dry run with your repo's Code Connect CLI and returns a `planId`; publishing then needs your confirmation (Local Mode)
+
+Later, when you implement a screen, `figma_get_code_connect_map` returns the mapped component and a snippet for each instance, so the code uses your components. See the [Code Connect guide](/code-connect).
+
+---
+
 ## ✏️ Design Creation (Local Mode & Cloud Mode)
 
 These scenarios require the Desktop Bridge plugin. In Local Mode, the plugin connects via WebSocket. In Cloud Mode, say "connect to my Figma plugin" first to pair via the cloud relay — then all the same prompts work from web-based AI clients like Claude.ai, v0, Replit, and Lovable.
@@ -385,6 +404,62 @@ This workflow leverages the screenshot feedback loop for precise design control.
 
 ---
 
+## 📌 FigJam Diagrams (Local Mode & Cloud Mode)
+
+These scenarios need a FigJam board open in Figma Desktop with the Desktop Bridge plugin running in it. In Local Mode the AI switches on the `figjam` toolset first.
+
+### Scenario: User Flow Diagram from a Description
+
+**Your situation:** You want the checkout flow on the team's planning board.
+
+**What to say:**
+
+```
+"Draw our checkout user flow on this FigJam board: View cart, then a
+'Has account?' decision that branches to Sign in or Guest checkout,
+both leading to Enter shipping, Payment and Order confirmed."
+```
+
+**What happens:**
+1. The AI writes the flow as a Mermaid flowchart
+2. `figjam_generate_diagram` lays it out and draws it in one call, in its own section beside what's already on the board
+3. The result maps each step's id to its FigJam node, so the AI can point at any step later
+
+### Scenario: Keep a Diagram Current After the Team Edits It
+
+**Your situation:** The team relabeled steps and added stickies to the diagram, and now the flow itself has changed.
+
+**What to say:**
+
+```
+"The checkout flow now has an Apple Pay step before Payment. Update the
+diagram, and keep what the team changed and added."
+```
+
+**What happens:**
+1. `figjam_read_diagram` lists what people changed since the diagram was drawn, with Mermaid for its current state
+2. The AI folds those changes into the source and adds the new step
+3. `figjam_replace_diagram` redraws it in the same place. The stickies people added move into the new version, and you're asked to confirm because the board's version is replaced
+
+### Scenario: Document a Whiteboard Sketch as Mermaid
+
+**Your situation:** The team sketched an onboarding flow by hand, and you want it in the repo's docs.
+
+**What to say:**
+
+```
+"Turn the flow in the 'Onboarding' section of this board into Mermaid I
+can paste into our README."
+```
+
+**What happens:**
+1. `figjam_read_diagram` reads the section: shapes, stickies, nested sections and connectors
+2. It returns a Mermaid flowchart that always parses, plus a JSON graph that `figjam_generate_diagram` can draw again
+
+See the [FigJam guide](figjam#diagrams-from-mermaid-or-json) for the diagram types and syntax.
+
+---
+
 ## ☁️ Cloud Mode Workflows
 
 These scenarios are for web-based AI clients (Claude.ai, v0, Replit, Lovable) that connect to Figma through the cloud relay. No local installation required — just the Desktop Bridge plugin running in Figma.
@@ -409,7 +484,7 @@ or
 1. AI generates a 6-character pairing code (valid for 5 minutes)
 2. You enter the code in the Desktop Bridge plugin's Cloud Mode section
 3. The plugin connects to the cloud relay — you're paired
-4. All 93 Cloud Mode tools — including write/create tools — are now available through the cloud relay
+4. All Cloud Mode tools — including write/create tools — are now available through the cloud relay
 
 **Follow-up prompts:**
 - "Create a card component with an image, title, and description"
@@ -604,23 +679,25 @@ or
 
 ## 🔄 Integration with Other Tools
 
-### With Figma Official Dev Mode MCP
+### With Figma's Official MCP Server
+
+Figma's official MCP server provides design context for code generation, including all published Code Connect, and reads and writes the mappings stored in Figma. Console MCP generates, audits and publishes Code Connect from your repo, and can check the result against the design and the token set.
 
 **Workflow:**
-1. Use Figma Dev Mode MCP to generate component code
-2. Use Figma Console MCP to get design token values
-3. Replace hardcoded values with tokens
-4. Use Console MCP to debug when integrated
+1. Generate component code with the official server's `get_design_context` (and Code Connect from either server, if your team uses it)
+2. Ask Console MCP for the component's token names and values (`figma_get_component_for_development_deep` or `figma_get_variables`)
+3. Replace any hardcoded values with tokens
+4. Run `figma_check_design_parity` to confirm the implementation matches the Figma component
 
 **Example:**
 ```
-// Step 1: Dev Mode MCP generates
+// Generated code contains a raw value
 <Button className="bg-[#4375ff]">Click me</Button>
 
-// Step 2: Console MCP provides token
+// Console MCP returns the bound token
 --color-primary: #4375FF
 
-// Step 3: You refactor
+// You refactor to the token
 <Button className="bg-primary">Click me</Button>
 ```
 
@@ -629,9 +706,9 @@ or
 ## 📚 More Examples
 
 See also:
-- [Tool Documentation](tools) - Complete API reference for all 121 tools
+- [Tool Documentation](tools) - Complete API reference for all 158 tools
 - [Architecture Overview](architecture) - Understanding deployment modes
-- [Example Prompts](../README.md#example-prompts) - Quick prompt examples
+- [Example Prompts](https://github.com/southleft/figma-console-mcp#-example-prompts) - Quick prompt examples on GitHub
 - [Troubleshooting](troubleshooting) - Solutions to common issues
 
 ---

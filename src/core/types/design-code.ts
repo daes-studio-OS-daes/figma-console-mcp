@@ -32,10 +32,10 @@ export interface CodeSpec {
 		gap?: number;
 		width?: number | string;
 		height?: number | string;
-		minWidth?: number;
-		minHeight?: number;
-		maxWidth?: number;
-		maxHeight?: number;
+		minWidth?: number | string;
+		minHeight?: number | string;
+		maxWidth?: number | string;
+		maxHeight?: number | string;
 		layoutDirection?: "horizontal" | "vertical";
 	};
 
@@ -202,6 +202,8 @@ export interface CodeDocInfo {
 	}>;
 	/** Component file path */
 	filePath?: string;
+	/** URL of a running Storybook (or story) for this component */
+	storybookUrl?: string;
 	/** Package name */
 	packageName?: string;
 	/** CVA or variant definition code block */

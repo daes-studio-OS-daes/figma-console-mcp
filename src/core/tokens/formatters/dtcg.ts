@@ -30,7 +30,7 @@ import type {
   TokenValue,
 } from "../types.js";
 import { FIGMA_MCP_EXTENSION_KEY } from "../types.js";
-import { formatDtcgReference } from "../alias-resolver.js";
+import { bareReference, formatDtcgReference } from "../alias-resolver.js";
 import {
   colorValueTo2025,
   dimensionLiteralTo2025,
@@ -218,6 +218,9 @@ function serializeAsDtcg(
       if (set.meta?.figmaCollectionId) {
         mcpMeta.figmaCollectionId = set.meta.figmaCollectionId;
       }
+      if (set.meta?.library) {
+        mcpMeta.library = set.meta.library;
+      }
       // Always stash the original name when it differs from the slug — this
       // is what makes diff matching work after round-trip.
       if (set.name !== setKey) {
@@ -371,7 +374,16 @@ function renderToken(
   if (token.extensions) {
     for (const [vendor, payload] of Object.entries(token.extensions)) {
       if (vendor === FIGMA_MCP_EXTENSION_KEY) {
-        mergeExtension(result, vendor, payload as Record<string, unknown>);
+        let ours = payload as Record<string, unknown>;
+        // A per-mode file carries only ITS mode's composition — otherwise every
+        // mode file repeats all modes and the last one read wins on import.
+        const composed = ours?.composedColor as Record<string, unknown> | undefined;
+        if (fileMode && composed && typeof composed === "object") {
+          const own = composed[fileMode];
+          const { composedColor: _all, ...rest } = ours;
+          ours = own !== undefined ? { ...rest, composedColor: { [fileMode]: own } } : rest;
+        }
+        mergeExtension(result, vendor, ours);
       } else {
         mergeExtension(result, vendor, payload);
       }
@@ -414,7 +426,7 @@ function encodeValue(
     return "";
   }
   if (value.reference) {
-    return formatDtcgReference(value.reference.replace(/^\{|\}$/g, "").split("."));
+    return formatDtcgReference(bareReference(value.reference).split("."));
   }
   if (value.literal === undefined) {
     warnings.push(

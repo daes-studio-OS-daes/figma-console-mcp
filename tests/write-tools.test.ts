@@ -28,9 +28,10 @@ interface RegisteredTool {
 function createMockServer() {
 	const tools: Record<string, RegisteredTool> = {};
 	return {
-		tool: jest.fn(
-			(name: string, description: string, schema: any, handler: any) => {
-				tools[name] = { name, description, schema, handler };
+		registerTool: jest.fn(
+			(name: string, config: { description?: string; inputSchema?: any }, handler: any) => {
+				const schema = config.inputSchema?.shape ?? config.inputSchema;
+				tools[name] = { name, description: config.description ?? "", schema, handler };
 			}
 		),
 		_tools: tools,
@@ -117,7 +118,7 @@ describe("Write Tools", () => {
 	// ========================================================================
 
 	it("registers all 31 write tools", () => {
-		expect(server.tool).toHaveBeenCalledTimes(31);
+		expect(server.registerTool).toHaveBeenCalledTimes(31);
 	});
 
 	// ========================================================================
@@ -125,11 +126,11 @@ describe("Write Tools", () => {
 	// ========================================================================
 
 	describe("figma_execute", () => {
-		it("caps timeout at 30000ms even when higher value requested", async () => {
+		it("caps timeout at 300000ms even when higher value requested", async () => {
 			const tool = server._getTool("figma_execute");
-			await tool.handler({ code: "return 1", timeout: 99999 });
+			await tool.handler({ code: "return 1", timeout: 999999 });
 
-			expect(mockConnector.executeCodeViaUI).toHaveBeenCalledWith("return 1", 30000, undefined);
+			expect(mockConnector.executeCodeViaUI).toHaveBeenCalledWith("return 1", 300000, undefined);
 		});
 
 		it("passes through smaller timeouts unchanged", async () => {

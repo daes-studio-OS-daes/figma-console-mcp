@@ -19,8 +19,10 @@
  *   - splitByCollection emits one file per set.
  */
 
+import { renderComposed, composedFallbackNote, num, referenceInExport } from "./composed-color.js";
+import { renderGradient } from "./gradient.js";
 import type { Token, TokenDocument, TokenSet, TokenValue } from "../types.js";
-import { buildTokenIndex, referenceTargetPath } from "../alias-resolver.js";
+import { buildTokenIndex, opaqueLibraryId, referenceTargetPath } from "../alias-resolver.js";
 import type { FormatOptions, FormatResult } from "./index.js";
 
 export function formatCssVars(
@@ -217,16 +219,32 @@ function emitTokenLines(
   // real Figma variable names (e.g. "tailwind colors/purple/50").
   const cssName = `--${prefix}${pathToCssName(token.path)}`;
 
+  // Composed color ("grey/900 at 50%") → color-mix so it follows the primitive.
+  if (value.composed) {
+    const r = renderComposed(value.composed, {
+      ref: (reference) => referenceInExport(reference, tokenIndex)
+        ? `var(--${prefix}${pathToCssName(referenceTargetPath(reference, tokenIndex))})`
+        : null,
+      colorLiteral: (hex) => formatCssValue(hex, "color"),
+      build: (color, op) =>
+        `color-mix(in srgb, ${color} ${"percent" in op ? `${num(op.percent)}%` : `calc(${op.ref} * 1%)`}, transparent)`,
+    });
+    if (r.kind === "expression") {
+      out.push(`  ${cssName}: ${r.text};`);
+      return;
+    }
+    warnings.push(composedFallbackNote(token.path, "CSS", r.reason, value));
+    if (value.literal === undefined) return;
+  }
+
   if (value.reference) {
     // Detect the cross-library alias sentinel ({__library:VariableID:...}).
     // Emitting var() for these produces broken CSS — the target doesn't
     // live in this file's variable set. Emit a clear comment that names
     // the original library variable ID instead, so the user can decide
     // how to handle it (manual literal, library import, etc.).
-    const bareRef = value.reference.replace(/^\{|\}$/g, "");
-    const libMatch = bareRef.match(/^__library:(.+)$/);
-    if (libMatch || bareRef === "unknown") {
-      const originalId = libMatch ? libMatch[1] : "unknown";
+    const originalId = opaqueLibraryId(value.reference);
+    if (originalId) {
       warnings.push(
         `Skipped ${token.path.join(".")} in CSS — references cross-library variable ${originalId}.`,
       );
@@ -272,6 +290,12 @@ function emitTokenLines(
     } else {
       warnings.push(`Token ${token.path.join(".")} has an unparseable shadow value — skipping.`);
     }
+    return;
+  }
+  if (token.type === "gradient" && typeof value.literal === "object") {
+    const g = renderGradient(value.literal);
+    if ("css" in g) out.push(`  ${cssName}: ${g.css};`);
+    else warnings.push(`Skipped ${token.path.join(".")} in CSS — ${g.skip}.`);
     return;
   }
 

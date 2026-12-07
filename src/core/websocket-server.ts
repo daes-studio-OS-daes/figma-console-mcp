@@ -18,10 +18,12 @@ import { EventEmitter } from 'events';
 import { createServer as createHttpServer, IncomingMessage, ServerResponse } from 'http';
 import type { Server as HttpServer } from 'http';
 import { readFileSync } from 'fs';
+import { connect as netConnect } from 'net';
 import { join } from 'path';
 import { createChildLogger } from './logger.js';
 import { PACKAGE_ROOT } from './resolve-package-root.js';
 import type { ConsoleLogEntry } from './types/index.js';
+import { bridgeCommandFailure } from './bridge-result.js';
 
 // Read version from package.json using the resolved package root.
 // PACKAGE_ROOT uses import.meta.url in ESM (production) and __dirname in CJS (Jest).
@@ -30,6 +32,11 @@ try {
   SERVER_VERSION = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf-8')).version;
 } catch {
   // Non-critical — version will show as 0.0.0
+}
+
+/** This package's version, as published — what MCP clients are told in `initialize`. */
+export function getServerVersion(): string {
+  return SERVER_VERSION;
 }
 
 /**
@@ -152,12 +159,39 @@ interface PendingRequest {
   targetFileKey: string;
 }
 
+/**
+ * A request that timed out before the plugin answered. Figma can't interrupt a
+ * running plugin script, so the plugin may still be working on it, and
+ * commands sent after it wait in line behind it.
+ */
+interface AbandonedRequest {
+  method: string;
+  sentAt: number;
+  timedOutAt: number;
+  targetFileKey: string;
+  /** Socket the request went out on; a reconnect means the plugin restarted. */
+  ws: WebSocket;
+}
+
+/** A file whose plugin stopped answering: two requests in a row timed out. */
+interface StalledFile {
+  method: string;
+  sentAt: number;
+  since: number;
+  ws: WebSocket;
+}
+
+/** Forget timed-out requests after this long; a reply that late is just logged as unsolicited. */
+const ABANDONED_REQUEST_TTL_MS = 15 * 60 * 1000;
+/** Stop failing fast after this long, so a plugin that recovered without replying gets traffic again. */
+const STALL_MAX_MS = 10 * 60 * 1000;
+
 export interface ConnectedFileInfo {
   fileName: string;
   fileKey: string | null;
   currentPage?: string;
   currentPageId?: string;
-  editorType?: 'figma' | 'figjam' | 'dev';
+  editorType?: 'figma' | 'figjam' | 'dev' | 'slides';
   connectedAt: number;
   /** Version reported by the imported plugin's code.js (FILE_INFO). Null when the plugin predates version reporting. */
   pluginVersion?: string | null;
@@ -238,15 +272,29 @@ export class FigmaWebSocketServer extends EventEmitter {
    * When true, the active file is pinned: new connections, reconnects, and
    * user interaction (selection/page changes) will NOT move the active target.
    * Lets the agent work in one file while the user works in another without
-   * commands silently routing to the wrong file. Cleared if the locked file
-   * disconnects.
+   * commands silently routing to the wrong file. If the locked file
+   * disconnects, the pin is held (see _heldPin) rather than moved.
    */
   private _targetLocked = false;
+  /**
+   * A pin whose file isn't connected: the pinned file disconnected, or the agent
+   * pinned a file that wasn't open yet. While set, commands without an explicit
+   * file are refused instead of going to whichever file is connected, and no other
+   * file becomes active on its own. Cleared when that file connects (it is pinned
+   * again), on an explicit switch, or on unlock.
+   */
+  private _heldPin: { fileKey: string; fileName: string | null } | null = null;
   private pendingRequests: Map<string, PendingRequest> = new Map();
+  private abandonedRequests: Map<string, AbandonedRequest> = new Map();
+  private stalledFiles: Map<string, StalledFile> = new Map();
   private requestIdCounter = 0;
   private options: WebSocketServerOptions;
   private _isStarted = false;
   private _startedAt = Date.now();
+  /** Set when ::1 was unreachable and the server re-bound on IPv4. */
+  private _loopbackFallback: string | null = null;
+  /** Reachability check for the bound IPv6 loopback. Replaceable in tests. */
+  static loopbackProbe: (host: string, port: number) => Promise<boolean> = (host, port) => canConnect(host, port, 1000);
   private consoleBufferSize = 1000;
   private documentChangeBufferSize = 200;
   /** Heartbeat interval for detecting dead connections via ping/pong */
@@ -364,15 +412,42 @@ export class FigmaWebSocketServer extends EventEmitter {
         this.httpServer.on('error', onStartupError);
         this.wss.on('error', onStartupError);
 
-        // Start listening on the HTTP server (which also handles WS upgrades)
-        this.httpServer.listen(this.options.port, this.options.host || 'localhost', () => {
+        const onListening = () => {
           this._isStarted = true;
           this.startHeartbeat();
           logger.info(
-            { port: this.options.port, host: this.options.host || 'localhost' },
+            { port: this.options.port, address: (this.httpServer?.address() as any)?.address, loopbackFallback: this._loopbackFallback },
             'WebSocket bridge server started (with HTTP plugin UI endpoint)'
           );
           resolve();
+        };
+
+        // Start listening on the HTTP server (which also handles WS upgrades).
+        // With the default host, Node may bind `localhost` to the IPv6 loopback
+        // only. If ::1 doesn't accept connections on this machine, nothing can
+        // reach the server, so check once and fall back to 127.0.0.1. A
+        // re-bind that fails (e.g. another server holds 127.0.0.1 on this
+        // port) goes through onStartupError, so the caller tries the next port.
+        this.httpServer.listen(this.options.port, this.options.host || 'localhost', () => {
+          const bound = this.httpServer?.address() as import('net').AddressInfo | null;
+          // Only the default (`localhost`) is checked: an explicit address is the user's choice.
+          const explicitHost = this.options.host && this.options.host !== 'localhost';
+          if (explicitHost || !bound || bound.address !== '::1') {
+            onListening();
+            return;
+          }
+          FigmaWebSocketServer.loopbackProbe('::1', bound.port).then((ok) => {
+            if (ok || !this.httpServer) {
+              onListening();
+              return;
+            }
+            logger.warn({ port: bound.port }, 'IPv6 loopback (::1) is not accepting connections (often a Mac out of local ports after a long uptime); re-binding on 127.0.0.1');
+            this.httpServer.close(() => {
+              if (!this.httpServer) return;
+              this._loopbackFallback = '127.0.0.1';
+              this.httpServer.listen(bound.port, '127.0.0.1', onListening);
+            });
+          });
         });
 
         this.wss.on('connection', (ws: WebSocket) => {
@@ -494,12 +569,36 @@ export class FigmaWebSocketServer extends EventEmitter {
       } else {
         clearTimeout(pending.timeoutId);
         this.pendingRequests.delete(message.id);
+        this.clearStall(pending.targetFileKey);
 
+        const refused = message.error ? null : bridgeCommandFailure(pending.method, message.result);
         if (message.error) {
           pending.reject(new Error(message.error));
+        } else if (refused) {
+          pending.reject(new Error(refused));
         } else {
           pending.resolve(message.result);
         }
+        return;
+      }
+    }
+
+    // Reply to a request we already gave up on: the plugin finished it late.
+    if (message.id && this.abandonedRequests.has(message.id)) {
+      const abandoned = this.abandonedRequests.get(message.id)!;
+      if (abandoned.ws === ws) {
+        this.abandonedRequests.delete(message.id);
+        this.clearStall(abandoned.targetFileKey);
+        logger.info(
+          {
+            id: message.id,
+            method: abandoned.method,
+            fileKey: abandoned.targetFileKey,
+            secondsAfterTimeout: Math.round((Date.now() - abandoned.timedOutAt) / 1000),
+            failed: !!message.error,
+          },
+          'Plugin answered a request after it timed out; the result was discarded'
+        );
         return;
       }
     }
@@ -565,7 +664,7 @@ export class FigmaWebSocketServer extends EventEmitter {
         if (found) {
           found.client.selection = message.data as SelectionInfo;
           found.client.lastActivity = Date.now();
-          if (!this._targetLocked) this._activeFileKey = found.fileKey;
+          if (!this._targetLocked && !this._heldPin) this._activeFileKey = found.fileKey;
         }
         this.emit('selectionChange', { fileKey: found?.fileKey ?? null, ...message.data });
       }
@@ -577,7 +676,7 @@ export class FigmaWebSocketServer extends EventEmitter {
           found.client.fileInfo.currentPage = message.data.pageName;
           found.client.fileInfo.currentPageId = message.data.pageId || null;
           found.client.lastActivity = Date.now();
-          if (!this._targetLocked) this._activeFileKey = found.fileKey;
+          if (!this._targetLocked && !this._heldPin) this._activeFileKey = found.fileKey;
         }
         this.emit('pageChange', { fileKey: found?.fileKey ?? null, ...message.data });
       }
@@ -636,9 +735,10 @@ export class FigmaWebSocketServer extends EventEmitter {
     if (previousEntry && previousEntry.fileKey !== fileKey) {
       this.clients.delete(previousEntry.fileKey);
       if (this._activeFileKey === previousEntry.fileKey) {
+        // The plugin moved to a different file. A pin on the old file is held,
+        // not moved to the new one: commands meant for it must not land elsewhere.
+        if (this._targetLocked) this.holdPin(previousEntry.fileKey, previousEntry.client.fileInfo.fileName);
         this._activeFileKey = null;
-        // The pinned plugin navigated to a different file — the old pin is
-        // meaningless, so release it rather than silently re-pinning the new file.
         this._targetLocked = false;
       }
       // In-flight commands to the old file can never receive a response now —
@@ -717,7 +817,10 @@ export class FigmaWebSocketServer extends EventEmitter {
         pluginVersion,
         pluginUpdateAvailable,
       },
-      selection: existing?.selection || null,
+      // Plugins that include a selection snapshot in FILE_INFO make the selection
+      // known on connect, not only after the next SELECTION_CHANGE (issue #156).
+      // Older plugins send no snapshot — keep the previous connection's value.
+      selection: (data.selection as SelectionInfo | undefined) || existing?.selection || null,
       documentChanges: existing?.documentChanges || [],
       metadataChanges: existing?.metadataChanges || [],
       consoleLogs: existing?.consoleLogs || [],
@@ -734,7 +837,18 @@ export class FigmaWebSocketServer extends EventEmitter {
     // _activeFileKey also releases the lock — so there is no "locked but nothing
     // active" case to re-adopt here, and a crash-reconnect within the grace window
     // keeps its active key (the grace timer is cleared before it can fire).
-    if (!this._targetLocked) {
+    // A pin whose file is gone is held in _heldPin (with nothing active), not
+    // dropped, so a different file can't quietly take its place.
+    // A held pin (its file disconnected or wasn't open yet) is re-applied when that
+    // file connects; until then no other file is adopted.
+    if (this._heldPin) {
+      if (this._heldPin.fileKey === fileKey) {
+        this._activeFileKey = fileKey;
+        this._targetLocked = true;
+        this._heldPin = null;
+        logger.info({ fileKey }, 'Pinned file connected — pin restored');
+      }
+    } else if (!this._targetLocked) {
       this._activeFileKey = fileKey;
     }
 
@@ -797,13 +911,16 @@ export class FigmaWebSocketServer extends EventEmitter {
         if (this._activeFileKey === fileKey) {
           this._activeFileKey = null;
           if (this._targetLocked) {
+            // Hold the pin rather than moving commands to another file: the agent
+            // pinned this file so its edits couldn't land anywhere else.
             this._targetLocked = false;
-            logger.info({ fileKey }, 'Target lock released — locked file disconnected');
-          }
-          for (const [fk, c] of this.clients) {
-            if (c.ws.readyState === WebSocket.OPEN) {
-              this._activeFileKey = fk;
-              break;
+            this.holdPin(fileKey, client.fileInfo.fileName);
+          } else {
+            for (const [fk, c] of this.clients) {
+              if (c.ws.readyState === WebSocket.OPEN) {
+                this._activeFileKey = fk;
+                break;
+              }
             }
           }
         }
@@ -821,6 +938,10 @@ export class FigmaWebSocketServer extends EventEmitter {
    */
   sendCommand(method: string, params: Record<string, any> = {}, timeoutMs = 15000, targetFileKey?: string): Promise<any> {
     return new Promise((resolve, reject) => {
+      if (!targetFileKey && this._heldPin) {
+        reject(new Error(heldPinMessage(this._heldPin)));
+        return;
+      }
       const fileKey = targetFileKey || this._activeFileKey;
 
       if (!fileKey) {
@@ -834,12 +955,59 @@ export class FigmaWebSocketServer extends EventEmitter {
         return;
       }
 
+      const stall = this.getStall(fileKey, client.ws);
+      if (stall) {
+        const busyFor = Math.round((Date.now() - stall.sentAt) / 1000);
+        reject(new Error(
+          `The Desktop Bridge plugin is still busy with ${stall.method}, sent ${busyFor}s ago, ` +
+          `so ${method} was not sent. Figma can't interrupt a running plugin script, and commands ` +
+          `sent now would wait behind it (and could run long after you gave up on them). ` +
+          `Wait for it to finish, or close and reopen the Desktop Bridge plugin to stop it.`
+        ));
+        return;
+      }
+
       const id = `ws_${++this.requestIdCounter}_${Date.now()}`;
+      const sentAt = Date.now();
+      // An earlier request to this file that timed out and is still unanswered:
+      // if this one times out too, the plugin is stuck rather than slow.
+      const queuedBehind = this.oldestAbandonedFor(fileKey, client.ws);
 
       const timeoutId = setTimeout(() => {
         if (this.pendingRequests.has(id)) {
           this.pendingRequests.delete(id);
-          reject(new Error(`WebSocket command ${method} timed out after ${timeoutMs}ms`));
+          this.pruneAbandoned();
+          this.abandonedRequests.set(id, {
+            method,
+            sentAt,
+            timedOutAt: Date.now(),
+            targetFileKey: fileKey,
+            ws: client.ws,
+          });
+          let detail = '';
+          if (queuedBehind && this.abandonedRequests.has(queuedBehind.id)) {
+            const earlier = queuedBehind.request;
+            this.stalledFiles.set(fileKey, {
+              method: earlier.method,
+              sentAt: earlier.sentAt,
+              since: Date.now(),
+              ws: client.ws,
+            });
+            detail =
+              ` The plugin is still busy with an earlier ${earlier.method} sent ` +
+              `${Math.round((Date.now() - earlier.sentAt) / 1000)}s ago that also timed out. ` +
+              `Figma can't interrupt a running plugin script, so commands wait behind it. ` +
+              `Commands to this file will now fail immediately until it finishes, or until ` +
+              `the Desktop Bridge plugin is closed and reopened.`;
+            logger.warn(
+              { fileKey, method, blockedBy: earlier.method, blockedForSeconds: Math.round((Date.now() - earlier.sentAt) / 1000) },
+              'Plugin is not answering: a second request timed out behind an earlier one'
+            );
+          } else if (method === 'EXECUTE_CODE') {
+            detail =
+              ' The script may still be running in Figma; commands sent before it finishes will wait behind it.';
+          }
+          reject(new Error(`WebSocket command ${method} timed out after ${timeoutMs}ms.${detail}`));
         }
       }, timeoutMs);
 
@@ -915,6 +1083,11 @@ export class FigmaWebSocketServer extends EventEmitter {
    * Only available after the server has started listening.
    * Returns the actual port — critical when using port 0 for OS-assigned ports.
    */
+  /** The address the server fell back to when ::1 was unreachable, or null. */
+  get loopbackFallback(): string | null {
+    return this._loopbackFallback;
+  }
+
   address(): import('net').AddressInfo | null {
     // Use the HTTP server's address (which is the actual listening socket)
     if (this.httpServer) {
@@ -1140,6 +1313,7 @@ export class FigmaWebSocketServer extends EventEmitter {
     if (client && client.ws.readyState === WebSocket.OPEN) {
       this._activeFileKey = fileKey;
       this._targetLocked = lock;
+      this._heldPin = null;
       logger.info({ fileKey, fileName: client.fileInfo.fileName, locked: lock }, 'Active file switched');
       this.emit('activeFileChanged', { fileKey, fileName: client.fileInfo.fileName, locked: lock });
       return true;
@@ -1165,8 +1339,31 @@ export class FigmaWebSocketServer extends EventEmitter {
     return true;
   }
 
+  /**
+   * Pin a file that isn't connected: commands are refused until it connects (then it
+   * is pinned) or the agent switches files. Used when the agent asks to pin a file
+   * whose plugin isn't open, so its commands can't fall through to another file.
+   */
+  holdPin(fileKey: string, fileName: string | null = null): void {
+    this._heldPin = { fileKey, fileName };
+    this._activeFileKey = null;
+    this._targetLocked = false;
+    logger.info({ fileKey, fileName }, 'Pinned file not connected — commands held until it connects or the target changes');
+  }
+
+  /** The pinned file that isn't connected, if commands are being held for it. */
+  getHeldPin(): { fileKey: string; fileName: string | null } | null {
+    return this._heldPin ? { ...this._heldPin } : null;
+  }
+
   /** Release the target lock; the active file resumes following user activity. */
   unlockTarget(): void {
+    if (this._heldPin) {
+      this._heldPin = null;
+      for (const [fk, c] of this.clients) {
+        if (c.ws.readyState === WebSocket.OPEN) { this._activeFileKey = fk; break; }
+      }
+    }
     this._targetLocked = false;
     logger.info({ fileKey: this._activeFileKey }, 'Target unlocked');
   }
@@ -1180,7 +1377,7 @@ export class FigmaWebSocketServer extends EventEmitter {
    * Get the editor type of the currently active file.
    * Returns 'figma' if no file is connected or editorType wasn't reported.
    */
-  getEditorType(): 'figma' | 'figjam' | 'dev' {
+  getEditorType(): 'figma' | 'figjam' | 'dev' | 'slides' {
     if (!this._activeFileKey) return 'figma';
     const client = this.clients.get(this._activeFileKey);
     return client?.fileInfo?.editorType || 'figma';
@@ -1193,6 +1390,42 @@ export class FigmaWebSocketServer extends EventEmitter {
   /**
    * Reject pending requests that were sent to a specific file
    */
+  /** The file's stall, if it still applies to this socket and hasn't expired. */
+  private getStall(fileKey: string, ws: WebSocket): StalledFile | null {
+    const stall = this.stalledFiles.get(fileKey);
+    if (!stall) return null;
+    if (stall.ws !== ws || Date.now() - stall.since > STALL_MAX_MS) {
+      this.stalledFiles.delete(fileKey);
+      return null;
+    }
+    return stall;
+  }
+
+  private clearStall(fileKey: string): void {
+    if (this.stalledFiles.delete(fileKey)) {
+      logger.info({ fileKey }, 'Plugin is answering again');
+    }
+  }
+
+  private oldestAbandonedFor(fileKey: string, ws: WebSocket): { id: string; request: AbandonedRequest } | null {
+    let oldest: { id: string; request: AbandonedRequest } | null = null;
+    for (const [id, request] of this.abandonedRequests) {
+      if (request.targetFileKey !== fileKey || request.ws !== ws) continue;
+      if (Date.now() - request.timedOutAt > ABANDONED_REQUEST_TTL_MS) continue;
+      if (!oldest || request.sentAt < oldest.request.sentAt) oldest = { id, request };
+    }
+    return oldest;
+  }
+
+  private pruneAbandoned(): void {
+    const now = Date.now();
+    for (const [id, request] of this.abandonedRequests) {
+      if (now - request.timedOutAt > ABANDONED_REQUEST_TTL_MS || request.ws.readyState !== WebSocket.OPEN) {
+        this.abandonedRequests.delete(id);
+      }
+    }
+  }
+
   private rejectPendingRequestsForFile(fileKey: string, reason: string): void {
     for (const [id, pending] of this.pendingRequests) {
       if (pending.targetFileKey === fileKey) {
@@ -1239,6 +1472,8 @@ export class FigmaWebSocketServer extends EventEmitter {
     this._pendingClients.clear();
 
     this.rejectPendingRequests('WebSocket server shutting down');
+    this.abandonedRequests.clear();
+    this.stalledFiles.clear();
 
     // Terminate all connected clients so wss.close() resolves promptly
     if (this.wss) {
@@ -1249,6 +1484,7 @@ export class FigmaWebSocketServer extends EventEmitter {
     this.clients.clear();
     this._activeFileKey = null;
     this._targetLocked = false;
+    this._heldPin = null;
 
     // Close WS server first (handles WebSocket connections)
     if (this.wss) {
@@ -1268,4 +1504,30 @@ export class FigmaWebSocketServer extends EventEmitter {
     this._isStarted = false;
     logger.info('WebSocket bridge server stopped');
   }
+}
+
+/** Why a command without an explicit file was refused while a pin is held. */
+export function heldPinMessage(pin: { fileKey: string; fileName: string | null }): string {
+  const name = pin.fileName ? `"${pin.fileName}" (${pin.fileKey})` : pin.fileKey;
+  return (
+    `The pinned file ${name} isn't connected, so this wasn't sent to another file. ` +
+    `Open the Desktop Bridge plugin in that file (it is pinned again when it connects), ` +
+    `or call figma_navigate to choose a connected file (figma_list_open_files lists them).`
+  );
+}
+
+/** True if a TCP connection to host:port succeeds within timeoutMs. */
+export function canConnect(host: string, port: number, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = netConnect({ host, port });
+    const done = (ok: boolean) => {
+      clearTimeout(timer);
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(ok);
+    };
+    const timer = setTimeout(() => done(false), timeoutMs);
+    socket.once('connect', () => done(true));
+    socket.once('error', () => done(false));
+  });
 }

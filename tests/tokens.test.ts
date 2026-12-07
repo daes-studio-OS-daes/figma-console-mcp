@@ -577,6 +577,151 @@ describe("token sync engine", () => {
       expect(errors.length).toBeGreaterThan(0);
       expect(errors[0]).toMatch(/Unresolvable/i);
     });
+
+    it("does not let set-name slug collisions misresolve aliases (regression)", () => {
+      // FIX: two collection names that slugify to the same key (CJK names
+      // "Set 一" and "Set 二" both slugify to "set") shared every
+      // set-qualified index key, so {set.color.primary} silently resolved
+      // to whichever set was indexed LAST — the same cross-collection
+      // misresolution the bare-path guard prevents.
+      const doc: TokenDocument = {
+        sets: [
+          {
+            name: "Set 一",
+            modes: ["Default"],
+            tokens: [
+              {
+                path: ["color", "primary"],
+                type: "color",
+                values: { Default: { literal: "#111111" } },
+              },
+              {
+                path: ["color", "brand"],
+                type: "color",
+                values: { Default: { reference: "{set.color.primary}" } },
+              },
+            ],
+          },
+          {
+            name: "Set 二",
+            modes: ["Default"],
+            tokens: [
+              {
+                path: ["color", "primary"],
+                type: "color",
+                values: { Default: { literal: "#222222" } },
+              },
+            ],
+          },
+        ],
+      };
+      const warnings: string[] = [];
+      const index = buildTokenIndex(doc, warnings);
+
+      // The colliding set-qualified key must NOT resolve to either token —
+      // silently picking the wrong collection is the bug this guards.
+      expect(() =>
+        resolveReference("{set.color.primary}", "Default", index),
+      ).toThrow(/Unresolvable/i);
+
+      // The collision is surfaced as a warning naming both collections.
+      expect(
+        warnings.some(
+          (w) =>
+            w.includes("Set 一") &&
+            w.includes("Set 二") &&
+            w.includes('slugify to "set"'),
+        ),
+      ).toBe(true);
+
+      // validateAliases reports the alias as unresolvable instead of
+      // blessing a misresolution.
+      const errors = validateAliases(doc);
+      expect(errors.length).toBeGreaterThan(0);
+      expect(errors[0]).toMatch(/Unresolvable/i);
+    });
+
+    it("keeps resolving non-clashing paths under a shared slug", () => {
+      // "Brand/Light" and "Brand Light" both slugify to "brand-light" but
+      // define different paths. The converter always writes set-qualified
+      // refs, so dropping every key under the shared slug would break
+      // {brand-light.color.primary} — only a path BOTH collections define
+      // is ambiguous.
+      const doc: TokenDocument = {
+        sets: [
+          {
+            name: "Brand/Light",
+            modes: ["Default"],
+            tokens: [
+              {
+                path: ["color", "primary"],
+                type: "color",
+                values: { Default: { literal: "#111111" } },
+              },
+              {
+                path: ["color", "shared"],
+                type: "color",
+                values: { Default: { literal: "#aaaaaa" } },
+              },
+            ],
+          },
+          {
+            name: "Brand Light",
+            modes: ["Default"],
+            tokens: [
+              {
+                path: ["space", "sm"],
+                type: "dimension",
+                values: { Default: { literal: { value: 4, unit: "px" } } },
+              },
+              {
+                path: ["color", "shared"],
+                type: "color",
+                values: { Default: { literal: "#bbbbbb" } },
+              },
+              {
+                path: ["color", "link"],
+                type: "color",
+                values: {
+                  Default: { reference: "{brand-light.color.primary}" },
+                },
+              },
+            ],
+          },
+        ],
+      };
+      const warnings: string[] = [];
+      const index = buildTokenIndex(doc, warnings);
+
+      expect(
+        resolveReference("{brand-light.color.primary}", "Default", index)
+          .literal,
+      ).toBe("#111111");
+      expect(
+        resolveReference("{brand-light.space.sm}", "Default", index).literal,
+      ).toEqual({ value: 4, unit: "px" });
+      // The one path both collections define is dropped, not misresolved.
+      expect(() =>
+        resolveReference("{brand-light.color.shared}", "Default", index),
+      ).toThrow(/Unresolvable/i);
+
+      // Exactly one slug-clash warning, naming the clashing key.
+      const clashWarnings = warnings.filter((w) => w.includes("slugify to"));
+      expect(clashWarnings).toHaveLength(1);
+      expect(clashWarnings[0]).toContain("{brand-light.color.shared}");
+      expect(clashWarnings[0]).toContain('"Brand/Light"');
+      expect(clashWarnings[0]).toContain('"Brand Light"');
+      // The bare-path warning for color.shared doesn't suggest the
+      // set-qualified key that is itself dropped.
+      const bareWarning = warnings.find((w) =>
+        w.startsWith('Token path "color.shared"'),
+      );
+      expect(bareWarning).toMatch(/Rename the collections/);
+
+      // Only the reference into the clashing key would fail validation;
+      // {brand-light.color.primary} validates cleanly.
+      expect(validateAliases(doc)).toEqual([]);
+    });
   });
 
   describe("tokens.config.json loader", () => {
@@ -863,6 +1008,53 @@ describe("token sync engine", () => {
       expect(ext.figmaResolvedType).toBe("EASING");
     });
 
+    describe("current Figma EASING shape (MotionEasing, Plugin API Update 133+)", () => {
+      const easingDoc = (value: unknown) =>
+        convertFigmaVariablesToDocument({
+          collections: [{ id: "c1", name: "Motion", modes: [{ modeId: "m1", name: "Default" }], variableIds: ["v1"] }],
+          variables: [
+            { id: "v1", name: "motion/ease", resolvedType: "EASING", variableCollectionId: "c1", valuesByMode: { m1: value } },
+          ],
+        } as any);
+
+      it("exports a bezier easing, rounding Figma's float32 noise", () => {
+        const { document, warnings } = easingDoc({
+          type: "CUSTOM_CUBIC_BEZIER",
+          easingFunctionCubicBezier: { x1: 0.20000000298023224, y1: 0, x2: 0, y2: 1 },
+        });
+        expect(warnings).toEqual([]);
+        expect(document.sets[0].tokens[0].values.Default.literal).toEqual([0.2, 0, 0, 1]);
+      });
+
+      it("exports named bezier types with their curve", () => {
+        const { document } = easingDoc({ type: "EASE_OUT_BACK", easingFunctionCubicBezier: { x1: 0.45, y1: 1.45, x2: 0.8, y2: 1 } });
+        expect(document.sets[0].tokens[0].values.Default.literal).toEqual([0.45, 1.45, 0.8, 1]);
+      });
+
+      it("keeps springs exact in extensions, with a fallback bezier", () => {
+        const { document, warnings } = easingDoc({ type: "BOUNCY", easingFunctionSpring: { bounce: 0.6938137821521027 } });
+        const token = document.sets[0].tokens[0];
+        expect(token.values.Default.literal).toEqual([0.25, 0.1, 0.25, 1.0]);
+        expect((token.extensions?.["figma-console-mcp"] as any).spring.Default).toEqual({ easingType: "BOUNCY", bounce: 0.6938 });
+        expect(warnings.join("\n")).toContain("a spring (BOUNCY)");
+      });
+
+      it("keeps HOLD in extensions", () => {
+        const { document } = easingDoc({ type: "HOLD" });
+        const token = document.sets[0].tokens[0];
+        expect(token.values.Default.literal).toEqual([0, 0, 1, 1]);
+        expect((token.extensions?.["figma-console-mcp"] as any).spring.Default).toEqual({ easingType: "HOLD" });
+      });
+
+      it("rounds TIMING float32 noise in milliseconds", () => {
+        const { document } = convertFigmaVariablesToDocument({
+          collections: [{ id: "c1", name: "Motion", modes: [{ modeId: "m1", name: "Default" }], variableIds: ["v1"] }],
+          variables: [{ id: "v1", name: "d", resolvedType: "TIMING", variableCollectionId: "c1", valuesByMode: { m1: 0.30000001192092896 } }],
+        } as any);
+        expect(document.sets[0].tokens[0].values.Default.literal).toEqual({ value: 300, unit: "ms" });
+      });
+    });
+
     it("preserves spring EASING parameters in extensions with a warning (DTCG can't express springs)", () => {
       const payload = {
         collections: [
@@ -1015,6 +1207,52 @@ describe("token sync engine", () => {
       expect(result.files[0].content).toContain(
         "--color-brand: var(--color-primary);",
       );
+    });
+
+    it("renders gradient tokens as CSS gradient functions, not raw JSON", async () => {
+      const formatCssVars = await lazy();
+      const doc: TokenDocument = {
+        sets: [
+          {
+            name: "Primitives",
+            modes: ["Default"],
+            tokens: [
+              {
+                path: ["gradient", "hero"],
+                type: "gradient",
+                values: {
+                  Default: {
+                    literal: {
+                      type: "linear",
+                      angle: 90,
+                      stops: [
+                        { color: "#ff0000", position: 0 },
+                        { color: "#0000ff", position: 1 },
+                      ],
+                    },
+                  },
+                },
+              },
+              {
+                path: ["gradient", "bad"],
+                type: "gradient",
+                values: { Default: { literal: { type: "weird", stops: [] } } },
+              },
+            ],
+          },
+        ],
+      };
+      const result = formatCssVars(doc, { target: { format: "css-vars" } });
+      const content = result.files[0].content;
+      expect(content).toContain(
+        "--gradient-hero: linear-gradient(90deg, #ff0000 0%, #0000ff 100%);",
+      );
+      expect(content).not.toContain("--gradient-bad:");
+      expect(
+        result.warnings.some((w) =>
+          w.includes("gradient.bad") && w.includes("unparseable"),
+        ),
+      ).toBe(true);
     });
 
     it("emits dark mode under .dark selector by convention", async () => {

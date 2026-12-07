@@ -300,6 +300,18 @@ export interface ComponentSearchResult {
  * surface in that case, or null when the search can proceed (including a
  * genuinely empty file, which loads WITHOUT a warning).
  */
+/**
+ * Unwrap a connector.getVariables() response. That call runs through
+ * EXECUTE_CODE, whose reply nests the script's return value under `result`
+ * ({ success, result: { variables, variableCollections } }). Reading `.data`
+ * instead (as the design-system cache did) silently yields zero tokens.
+ */
+export function unwrapBridgeVariables(raw: any): { variables: any[]; variableCollections: any[] } | null {
+	const data = raw?.result?.variables ? raw.result : raw?.data?.variables ? raw.data : raw;
+	if (!data || data.success === false || !Array.isArray(data.variables)) return null;
+	return { variables: data.variables, variableCollections: data.variableCollections || [] };
+}
+
 export function componentSearchLoadFailure(
 	manifest: DesignSystemManifest,
 	loadWarning: string | undefined,
@@ -318,7 +330,7 @@ export function componentSearchLoadFailure(
 export function searchComponents(
 	manifest: DesignSystemManifest,
 	query: string,
-	options?: { category?: string; limit?: number; offset?: number }
+	options?: { category?: string; limit?: number; offset?: number; includePrivate?: boolean }
 ): { results: ComponentSearchResult[]; total: number; hasMore: boolean } {
 	const limit = options?.limit ?? 10;
 	const offset = options?.offset ?? 0;
@@ -370,17 +382,57 @@ export function searchComponents(
 		}
 	}
 
-	const total = allResults.length;
-	// Truncate long doc blocks in search hits — full text is available via
-	// figma_get_component_details.
-	const paginatedResults = allResults.slice(offset, offset + limit).map((r) =>
-		r.description && r.description.length > 200
-			? { ...r, description: `${r.description.slice(0, 200)}…`, descriptionTruncated: true }
-			: r,
-	);
+	// Rank by relevance (results used to come back in file order, so a set
+	// whose DESCRIPTION mentioned "button" could outrank the Button set).
+	// Stable sort: within a tier, sets stay ahead of standalone components.
+	if (queryLower) {
+		const tier = (r: ComponentSearchResult): number => {
+			const n = r.name.toLowerCase();
+			if (n === queryLower) return 0;
+			if (n.startsWith(queryLower)) return 1;
+			if (n.split(/[\s/_\-=,.]+/).includes(queryLower)) return 2;
+			if (n.includes(queryLower)) return 3;
+			return 4; // description-only match
+		};
+		allResults.sort((a, b) => tier(a) - tier(b));
+	}
+
+	// Private ("."/"_" prefixes) and archived/deprecated components aren't meant
+	// for use; leave them out unless asked for.
+	const visible = options?.includePrivate ? allResults : allResults.filter((r) => !isPrivateOrRetiredName(r.name));
+	const total = visible.length;
+	// A one-sentence teaser per hit; full text via figma_get_component_details.
+	const paginatedResults = visible.slice(offset, offset + limit).map(compactSearchResult);
 	const hasMore = offset + limit < total;
 
 	return { results: paginatedResults, total, hasMore };
+}
+
+/** Private ("." / "_" prefixed segment) or archived / deprecated by name. */
+export function isPrivateOrRetiredName(name: string): boolean {
+	const segs = name.split("/").map((seg) => seg.trim());
+	return (
+		segs.some((seg) => /^[._]/.test(seg)) ||
+		// A whole folder or name segment that marks retirement ("Archive/…", "Deprecated Button"),
+		// not any name that merely contains the word ("Icons/Archive" is an archive icon).
+		segs.slice(0, -1).some((seg) => /^(archived?|deprecated|old|legacy|do not use|don't use)$/i.test(seg)) ||
+		/^(deprecated|archived)\b/i.test(segs[segs.length - 1] ?? "") ||
+		/[([](deprecated|archived|do not use|don't use)[)\]]/i.test(name)
+	);
+}
+
+/** First sentence of a description, at most 120 characters. */
+export function descriptionTeaser(desc: string | undefined): string | undefined {
+	if (!desc) return undefined;
+	const first = desc.replace(/\s+/g, " ").trim().split(/(?<=[.!?])\s/)[0];
+	return first.length > 120 ? `${first.slice(0, 117)}…` : first;
+}
+
+/** Search hit without fields the name already says (category) or that are noise. */
+export function compactSearchResult<T extends { description?: string; category?: string; descriptionTruncated?: boolean }>(r: T): T {
+	const { category: _c, descriptionTruncated: _t, ...rest } = r as any;
+	const d = descriptionTeaser(r.description);
+	return { ...rest, ...(d ? { description: d } : { description: undefined }) } as T;
 }
 
 /**
@@ -476,6 +528,48 @@ export function getTokenSummary(manifest: DesignSystemManifest): {
 export function rgbToHex(color: { r: number; g: number; b: number }): string {
 	const toHex = (n: number) => Math.round(n * 255).toString(16).padStart(2, '0');
 	return `#${toHex(color.r)}${toHex(color.g)}${toHex(color.b)}`.toUpperCase();
+}
+
+/**
+ * Build a resolver from a raw Figma color value to the hex Figma renders in
+ * each collection's default mode. Follows aliases and composed colors
+ * ({ color, opacity } — opacity a percent, applied only to an opaque color).
+ * Plain figmaColorToHex can't follow aliases, so an aliased color came out as
+ * #000000.
+ */
+export function makeFigmaColorResolver(
+	variables: Array<{ id: string; variableCollectionId?: string; valuesByMode?: Record<string, any> }>,
+	collections: Array<{ id: string; defaultModeId?: string }>,
+): (value: any) => string {
+	const byId = new Map(variables.map((v) => [v.id, v]));
+	const defaultMode = new Map(collections.map((c) => [c.id, c.defaultModeId]));
+	const valueOf = (id: string): any => {
+		const v = byId.get(id);
+		if (!v?.valuesByMode) return undefined;
+		const mode = (v.variableCollectionId && defaultMode.get(v.variableCollectionId)) || Object.keys(v.valuesByMode)[0];
+		return v.valuesByMode[mode];
+	};
+	const resolve = (value: any, depth: number): any => {
+		if (depth > 20 || value === undefined || value === null) return undefined;
+		if (typeof value === 'object' && value.type === 'VARIABLE_ALIAS') return resolve(valueOf(value.id), depth + 1);
+		if (typeof value === 'object' && 'color' in value && 'opacity' in value && !('r' in value)) {
+			const color = resolve(value.color, depth + 1);
+			const opacity = resolve(value.opacity, depth + 1);
+			if (!color || typeof color !== 'object' || !('r' in color) || typeof opacity !== 'number') return undefined;
+			const a = color.a ?? 1;
+			return { ...color, a: a < 1 ? a : Math.max(0, Math.min(1, opacity / 100)) };
+		}
+		return value;
+	};
+	return (value: any) => {
+		const resolved = resolve(value, 0);
+		if (resolved && typeof resolved === 'object' && 'r' in resolved) {
+			const hex = rgbToHex(resolved);
+			const a = resolved.a ?? 1;
+			return a < 1 ? `${hex}${Math.round(a * 255).toString(16).padStart(2, '0').toUpperCase()}` : hex;
+		}
+		return figmaColorToHex(resolved);
+	};
 }
 
 /**
